@@ -91,6 +91,7 @@ export {
   deliveriesScreen,
   ENDPOINTS_SCREEN_ID,
   endpointsScreen,
+  SCREEN_PERMISSION,
   WEBHOOKS_PACKAGE,
   webhookScreens,
 } from './screens.ts'

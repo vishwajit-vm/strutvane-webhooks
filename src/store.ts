@@ -216,8 +216,8 @@ export class WebhookStore {
       consecutive_failures: 0,
       last_success_at: null,
       last_failure_at: null,
-      created_at: values.now,
-      updated_at: values.now,
+      registered_at: values.now,
+      changed_at: values.now,
     })
     return toEndpoint(row)
   }
@@ -273,7 +273,7 @@ export class WebhookStore {
         ? sql`${sql.id(column)} = ${JSON.stringify(value)}`
         : sql`${sql.id(column)} = ${value}`,
     )
-    sets.push(sql`${sql.id('updated_at')} = ${now}`)
+    sets.push(sql`${sql.id('changed_at')} = ${now}`)
     const model = this.#endpoints
     const tenant = tenantCondition(model, this.#tenant())
     const result = await runStatement(
@@ -383,7 +383,7 @@ export class WebhookStore {
         claimed_until: null,
         last_status: null,
         last_error: null,
-        created_at: values.now,
+        queued_at: values.now,
         finished_at: null,
       })
       return toDelivery(row)
@@ -637,8 +637,8 @@ function toEndpoint(row: ModelRow): StoredEndpoint {
     consecutiveFailures: numberValue(row['consecutive_failures']) ?? 0,
     lastSuccessAt: numberValue(row['last_success_at']),
     lastFailureAt: numberValue(row['last_failure_at']),
-    createdAt: numberValue(row['created_at']) ?? 0,
-    updatedAt: numberValue(row['updated_at']) ?? 0,
+    createdAt: numberValue(row['registered_at']) ?? 0,
+    updatedAt: numberValue(row['changed_at']) ?? 0,
   }
 }
 
@@ -658,7 +658,7 @@ function toDelivery(row: ModelRow): StoredDelivery {
     claimedUntil: numberValue(row['claimed_until']),
     lastStatus: numberValue(row['last_status']),
     lastError: textValue(row['last_error']),
-    createdAt: numberValue(row['created_at']) ?? 0,
+    createdAt: numberValue(row['queued_at']) ?? 0,
     finishedAt: numberValue(row['finished_at']),
   }
 }

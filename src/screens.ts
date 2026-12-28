@@ -154,8 +154,14 @@ export function deliveriesScreen(path: string): TableTimelineScreen<ScreenText> 
 }
 
 /**
+ * The permission a tenant-facing screen needs (RFC-0016 §8 answer 5: the framework refuses a
+ * tenant screen with only a `visible` check). Grant it to the roles that manage webhooks.
+ */
+export const SCREEN_PERMISSION = 'webhooks.manage'
+
+/**
  * The registrations the provider adds: tenant screens (or any, without tenancy), shown to people
- * the `WebhookEndpoint` policy lets `viewAny`.
+ * with the `webhooks.manage` permission whom the `WebhookEndpoint` policy also lets `viewAny`.
  *
  * @example
  * registry.for(WEBHOOKS_PACKAGE).add(...webhookScreens('/api/_webhooks', () => policies, true))
@@ -169,7 +175,7 @@ export function webhookScreens(
     may(policies(), 'viewAny', context.actor, {})
   const audience = tenancy ? 'tenant' : 'any'
   return [
-    { screen: endpointsScreen(path), visible, audience },
-    { screen: deliveriesScreen(path), visible, audience },
+    { screen: endpointsScreen(path), permission: SCREEN_PERMISSION, visible, audience },
+    { screen: deliveriesScreen(path), permission: SCREEN_PERMISSION, visible, audience },
   ]
 }

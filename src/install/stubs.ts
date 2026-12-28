@@ -146,6 +146,7 @@ export function migrationSource(tenancy: boolean, column = 'tenant_id'): string 
 // - webhook_endpoints: secret and previous_secret are encrypted with the app key (never shown
 //   again after creation); an endpoint is enabled while disabled_reason is null.
 // - webhook_deliveries: one row per message and endpoint; payload is the exact body signed.
+//   (registered_at, changed_at and queued_at: created_at/updated_at are the framework's own.)
 // - webhook_attempts: one row per HTTP attempt (no response body is stored).
 // - webhook_receipts: message ids of accepted incoming webhooks (replay protection).
 export default migration({
@@ -164,8 +165,8 @@ ${tenant}        t.string('url', 2048)
         t.integer('consecutive_failures')
         t.bigInteger('last_success_at').nullable()
         t.bigInteger('last_failure_at').nullable()
-        t.bigInteger('created_at')
-        t.bigInteger('updated_at')
+        t.bigInteger('registered_at')
+        t.bigInteger('changed_at')
         t.index([${lead}'disabled_reason'])
       },
       { internal: true },
@@ -184,7 +185,7 @@ ${tenant}        t.bigInteger('endpoint_id')
         t.bigInteger('claimed_until').nullable()
         t.integer('last_status').nullable()
         t.string('last_error', 32).nullable()
-        t.bigInteger('created_at')
+        t.bigInteger('queued_at')
         t.bigInteger('finished_at').nullable()
         t.unique([${lead}'endpoint_id', 'message_id'])
         t.index([${lead}'status', 'next_attempt_at'])

@@ -64,7 +64,11 @@ describe.each<{ engine: EngineName; runtimeRole: boolean }>([
     await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }), TENANT_A)
     expect(fx.http.recorded().map((r) => r.url)).toEqual(['https://a.example.com/in'])
     const bus = fx.app.make(EventBusToken) as unknown as WebhookBus
+    // A bridged event goes to the team its tenantId names (the context alone is not enough
+    // unless the catalogue says tenant: 'context').
     await fx.inApp(() => bus.emit('invoice.paid', { id: 2 }), TENANT_B)
+    expect(fx.http.recorded()).toHaveLength(1)
+    await fx.inApp(() => bus.emit('invoice.paid', { id: 2 }, { tenantId: TENANT_B }), TENANT_B)
     expect(fx.http.recorded().map((r) => r.url)).toEqual([
       'https://a.example.com/in',
       'https://b.example.com/in',

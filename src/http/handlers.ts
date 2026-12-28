@@ -12,13 +12,18 @@
  *    row-level security only find the team's own rows);
  * 5. the ability for a change denies: `403`.
  *
+ * Subscribing an endpoint to an event whose catalogue entry names a `permission` (on create, or a
+ * PATCH that adds the event) also needs that permission from the app's `PermissionProvider`:
+ * otherwise `422` with an `event_not_permitted` issue per event, after the policy's `create`
+ * allowed the draft. `GET /events` lists only the events the actor may subscribe to.
+ *
  * An unexpected error is logged by name and code (never its message, which may quote data) and
  * answers `503 webhooks_unavailable`.
  *
  * @module
  */
 import type { AuthUser, HttpContext, PolicyRegistry } from '@strutvane/framework'
-import type { ListResult, Logger } from '@strutvane/framework/contracts'
+import type { Actor, ListResult, Logger, ValidationIssue } from '@strutvane/framework/contracts'
 import { currentTenant } from '@strutvane/framework/database'
 import { errorFields, invalid, issue, isTenantRequired, isWebhooksError } from '../errors.ts'
 import { checkCreate, checkUpdate } from '../input.ts'
@@ -90,6 +95,25 @@ export function createHandlers(options: HandlerOptions): WebhookHandlers {
     return found
   }
 
+  /**
+   * Refuse the events of `events` that `user` may not subscribe to (a `permission` the app's
+   * PermissionProvider doesn't grant), one `event_not_permitted` issue each at its index in
+   * `listed`.
+   */
+  const checkPermitted = async (
+    service: WebhookService,
+    user: AuthUser,
+    events: readonly string[],
+    listed: readonly string[],
+  ): Promise<void> => {
+    const refused = await service.notPermitted(actorOf(user), events)
+    if (refused.length === 0) return
+    const issues: ValidationIssue[] = refused.map((name) =>
+      issue(['events', listed.indexOf(name)], 'event_not_permitted', {}, 'event'),
+    )
+    throw invalid(issues)
+  }
+
   const objectBody = async (ctx: HttpContext): Promise<Readonly<Record<string, unknown>>> => {
     const body: unknown = await ctx.body()
     if (!isPlainObject(body)) throw invalid([issue([], 'invalid_type', {}, 'request body')])
@@ -100,7 +124,7 @@ export function createHandlers(options: HandlerOptions): WebhookHandlers {
     events: (ctx) =>
       serve(ctx, async (_user, _registry, service) => {
         parseNoQuery(ctx.query)
-        return json(200, { data: service.catalogue() })
+        return json(200, { data: await service.catalogue(actorOf(ctx.user)) })
       }),
     listEndpoints: (ctx) =>
       serve(ctx, async (_user, _registry, service) => {
@@ -116,6 +140,7 @@ export function createHandlers(options: HandlerOptions): WebhookHandlers {
         // The policy sees the would-be endpoint (its URL and events), so the body is checked first.
         const draft = checkCreate(await objectBody(ctx), service.settings)
         if (!(await may(registry, 'create', user, draft))) return problem('webhooks_forbidden')
+        await checkPermitted(service, user, draft.events, draft.events)
         const created = await service.createEndpoint(draft)
         return json(201, { data: created.endpoint, secret: created.secret })
       }),
@@ -143,6 +168,11 @@ export function createHandlers(options: HandlerOptions): WebhookHandlers {
             events: patch.events ?? endpoint.events,
           }
           if (!(await may(registry, 'create', user, draft))) return problem('webhooks_forbidden')
+        }
+        // Only the events the PATCH adds need their permission: the endpoint already had the rest.
+        if (patch.events !== undefined) {
+          const added = patch.events.filter((name) => !endpoint.events.includes(name))
+          await checkPermitted(service, user, added, patch.events)
         }
         return json(200, { data: await service.updateEndpoint(endpoint.id, patch) })
       }),
@@ -195,6 +225,15 @@ export function createHandlers(options: HandlerOptions): WebhookHandlers {
         return json(202, { data: await service.retryDelivery(delivery.id) })
       }),
   }
+}
+
+/**
+ * The request's user as the `Actor` a `PermissionProvider` expects. The framework's `ctx.user` is
+ * the actor the auth hook resolved (`AuthUser` is `Actor` unless the app augments the user
+ * registry, which only narrows what its own code sees).
+ */
+function actorOf(user: AuthUser | null): Actor | null {
+  return user as Actor | null
 }
 
 /** The framework's list shape (RFC-0016 §3.5), which the admin screens read. */

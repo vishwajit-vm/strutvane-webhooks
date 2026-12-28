@@ -68,12 +68,7 @@ describe('WebhooksServiceProvider', () => {
     expect(await fx.inApp(async () => webhooks())).toBe(fx.service())
     expect(DELIVER_JOB).toBe('webhooks.deliver')
     expect(new WebhooksServiceProvider().settings).toBeUndefined()
-    expect(
-      fx
-        .service()
-        .catalogue()
-        .map((e) => e.name),
-    ).toContain('invoice.paid')
+    expect((await fx.service().catalogue(null)).map((e) => e.name)).toContain('invoice.paid')
   })
 
   it('works without a config file, and mounts under a configured path', async () => {

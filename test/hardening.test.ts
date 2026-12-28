@@ -35,16 +35,19 @@ describe.each<EngineName>(['sqlite', 'pglite'])('idempotent fan-out on %s', (eng
       await endpoint(fx, { url: `https://${host}.example.com/in` })
     const id = '0193b2a4-c0de-7000-8000-0000000000aa'
     expect(
-      (await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }, { id }))).deliveries,
+      (await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }, { idempotencyKey: id })))
+        .deliveries,
     ).toBe(3)
     // A redelivered event: every insert is a duplicate.
     expect(
-      (await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }, { id }))).deliveries,
+      (await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }, { idempotencyKey: id })))
+        .deliveries,
     ).toBe(0)
     // A new endpoint since: the duplicates for the others must not stop its delivery.
     await endpoint(fx, { url: 'https://d.example.com/in' })
     expect(
-      (await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }, { id }))).deliveries,
+      (await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }, { idempotencyKey: id })))
+        .deliveries,
     ).toBe(1)
     const urls = fx.http.recorded().map((r) => r.url)
     expect(urls.sort()).toEqual([

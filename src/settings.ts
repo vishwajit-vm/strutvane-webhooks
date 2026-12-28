@@ -7,6 +7,7 @@
  *
  * @module
  */
+import type { Permission } from '@strutvane/framework/contracts'
 import { configError } from './errors.ts'
 import {
   EVENT_NAME,
@@ -34,10 +35,22 @@ export const DEFAULT_BACKOFF: readonly number[] = Object.freeze([
 ])
 
 /**
+ * Where a bridged custom event's tenant comes from (RFC-0035 §3):
+ * - `'event'` (default): only the event's own `tenantId`; an event without one is not delivered
+ *   in a tenancy app;
+ * - `'context'`: the event's `tenantId`, else the tenant the emitting code runs in (`bus.emit`
+ *   doesn't copy it onto the event, gap 11).
+ *
+ * @example
+ * const from: EventTenantSource = 'context'
+ */
+export type EventTenantSource = 'event' | 'context'
+
+/**
  * One event of the catalogue, resolved.
  *
  * @example
- * const paid: EventSettings = { name: 'invoice.paid', description: 'An invoice was paid', fields: undefined, listen: true }
+ * const paid: EventSettings = { name: 'invoice.paid', description: 'An invoice was paid', fields: undefined, listen: true, permission: undefined, tenant: 'event' }
  */
 export interface EventSettings {
   readonly name: string
@@ -46,6 +59,16 @@ export interface EventSettings {
   readonly fields: readonly string[] | undefined
   /** Subscribe to this name on the app's event bus. */
   readonly listen: boolean
+  /**
+   * The permission an actor needs to subscribe an endpoint to this event
+   * (`PermissionProvider.can(actor, permission)`), and to see it in `GET /events`. A subscription
+   * is a standing, tenant-wide export of every listed field of every row the event carries, so
+   * name one for any event whose data some members may not read. With a permission and no
+   * `PermissionProvider` bound, nobody can subscribe to the event (fail closed).
+   */
+  readonly permission: Permission | undefined
+  /** Where a bridged custom event's tenant comes from ({@link EventTenantSource}). */
+  readonly tenant: EventTenantSource
 }
 
 /**
@@ -76,7 +99,9 @@ export interface WebhooksSettings {
     readonly backoff: readonly number[]
     readonly maxPayloadBytes: number
     readonly maxResponseBytes: number
+    /** The queue connection (`undefined`: the app's default connection). */
     readonly connection: string | undefined
+    /** The queue the delivery jobs go to (default {@link DEFAULT_QUEUE}). */
     readonly queue: string
     /**
      * The most attempts one tenant (the whole app without tenancy) may have in flight at once;
@@ -120,7 +145,7 @@ const KNOWN_KEYS = [
   'retentionDays',
   'incoming',
 ] as const
-const EVENT_KEYS = ['description', 'fields', 'listen'] as const
+const EVENT_KEYS = ['description', 'fields', 'listen', 'permission', 'tenant'] as const
 const DELIVERY_KEYS = [
   'timeoutMs',
   'maxAttempts',
@@ -143,6 +168,11 @@ const INCOMING_KEYS = ['secrets', 'toleranceSeconds', 'maxBytes'] as const
 const FIELD = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
 const QUEUE_NAME = /^[A-Za-z0-9_.-]{1,64}$/
 const ALLOW_ENTRY = /^[A-Za-z0-9*.:/_-]{1,255}$/
+/** A permission name such as `post.viewAny` or `invoices.export` (never the wildcard `*`). */
+const PERMISSION = /^[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z][A-Za-z0-9_-]*)+$/
+
+/** The default `delivery.queue`: webhook jobs get their own queue, so slow receivers hold only webhook workers. */
+export const DEFAULT_QUEUE = 'webhooks'
 
 /** The default per-tenant cap on attempts in flight with tenancy (`delivery.maxInFlightPerTenant`). */
 export const DEFAULT_MAX_IN_FLIGHT = 10
@@ -202,7 +232,7 @@ export function resolveSettings(input: unknown, context: SettingsContext = {}): 
         DEFAULT_MAX_RESPONSE_BYTES,
       ),
       connection: optionalName(delivery['connection'], 'delivery.connection'),
-      queue: optionalName(delivery['queue'], 'delivery.queue') ?? 'default',
+      queue: optionalName(delivery['queue'], 'delivery.queue') ?? DEFAULT_QUEUE,
       maxInFlightPerTenant:
         delivery['maxInFlightPerTenant'] === undefined
           ? undefined
@@ -281,9 +311,24 @@ function events(raw: unknown): Readonly<Record<string, EventSettings>> {
       description,
       fields: fields === undefined ? undefined : Object.freeze([...new Set(fields as string[])]),
       listen: bool(entry['listen'], `${where}.listen`, true),
+      permission: permission(entry['permission'], `${where}.permission`),
+      tenant: tenantSource(entry['tenant'], `${where}.tenant`),
     })
   }
   return Object.freeze(out)
+}
+
+function permission(raw: unknown, where: string): Permission | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'string' || raw.length > 128 || !PERMISSION.test(raw))
+    throw configError(where, 'a permission name such as invoices.export (never *)')
+  return raw as Permission
+}
+
+function tenantSource(raw: unknown, where: string): EventTenantSource {
+  if (raw === undefined) return 'event'
+  if (raw !== 'event' && raw !== 'context') throw configError(where, "'event' or 'context'")
+  return raw
 }
 
 function incoming(raw: unknown): Readonly<Record<string, IncomingSettings>> {

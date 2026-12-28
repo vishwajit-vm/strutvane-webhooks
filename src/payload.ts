@@ -3,10 +3,11 @@
  * signed byte for byte as stored.
  *
  * **Only what the catalogue lists leaves the app** (RFC-0035 §3). A framework model event carries
- * the whole record (`{ table, key, record }`), every column included; sending it as is would leak
- * any column added later (a password hash, an internal note). So for a model event only the
- * listed `fields` of its record go out, and without `fields` only its id. A custom event's payload
- * is the app's own choice: it goes out as is, or narrowed to `fields` when listed.
+ * the whole record (`{ table, model, key, record, changed?, soft? }`), every column included;
+ * sending it as is would leak any column added later (a password hash, an internal note). So for a
+ * model event only the listed `fields` of its record go out (with `changed` narrowed to those
+ * fields, and `soft`), and without `fields` only its id. A custom event's payload is the app's own
+ * choice: it goes out as is, or narrowed to `fields` when listed.
  *
  * @module
  */
@@ -18,35 +19,67 @@ import { isPlainObject } from './settings.ts'
 export const MAX_DEPTH = 32
 
 /**
- * A model event's payload as the framework emits it (checked, never trusted blindly).
+ * A model event's payload as the framework emits it (`ModelEventPayload` from
+ * `@strutvane/framework/database`), checked here, never trusted blindly.
  *
  * @example
- * isModelPayload({ table: 'posts', key: 1, record: { id: 1 } }) // true
+ * const created: ModelPayload = { table: 'posts', model: 'Post', key: 1, record: { id: 1 } }
  */
-export function isModelPayload(payload: unknown): payload is {
+export interface ModelPayload {
   readonly table: string
+  readonly model: string
   readonly key: unknown
   readonly record: Readonly<Record<string, unknown>>
-} {
+  /** `*.updated` only: the columns that changed. */
+  readonly changed?: readonly string[]
+  /** `*.deleted` only: `true` for a soft delete. */
+  readonly soft?: boolean
+}
+
+/**
+ * Is `payload` a framework model event's payload? `table` and `model` are strings, `key` is
+ * present, `record` is a plain object, and `changed` / `soft`, when present, have their types.
+ *
+ * @example
+ * isModelPayload({ table: 'posts', model: 'Post', key: 1, record: { id: 1 } }) // true
+ */
+export function isModelPayload(payload: unknown): payload is ModelPayload {
+  if (
+    !isPlainObject(payload) ||
+    typeof payload['table'] !== 'string' ||
+    typeof payload['model'] !== 'string' ||
+    !('key' in payload) ||
+    !isPlainObject(payload['record'])
+  )
+    return false
+  const changed = payload['changed']
+  const soft = payload['soft']
   return (
-    isPlainObject(payload) &&
-    typeof payload['table'] === 'string' &&
-    'key' in payload &&
-    isPlainObject(payload['record'])
+    (changed === undefined ||
+      (Array.isArray(changed) && changed.every((column) => typeof column === 'string'))) &&
+    (soft === undefined || typeof soft === 'boolean')
   )
 }
 
 /**
- * The `data` member for `payload` under the event's settings (see the module docs).
+ * The `data` member for `payload` under the event's settings (see the module docs). For a model
+ * event with `fields`: the record picked to `fields`, plus `changed` filtered to `fields` (on
+ * updates) and `soft` (on deletes); those two names are therefore reserved in a model event's
+ * `data`. Without `fields`: `{ id: key }`.
  *
  * @example
- * dataFor({ name: 'post.created', description: '', fields: ['id', 'title'], listen: true }, { table: 'posts', key: 1, record: { id: 1, title: 'Hi', secret: 'x' } })
- * // { id: 1, title: 'Hi' }
+ * dataFor(postCreated, { table: 'posts', model: 'Post', key: 1, record: { id: 1, title: 'Hi', secret: 'x' } })
+ * // { id: 1, title: 'Hi' } when fields is ['id', 'title']
  */
 export function dataFor(event: EventSettings, payload: unknown): unknown {
   if (isModelPayload(payload)) {
     if (event.fields === undefined) return { id: payload.key }
-    return pick(payload.record, event.fields)
+    const fields = event.fields
+    const data = pick(payload.record, fields)
+    if (payload.changed !== undefined)
+      data['changed'] = payload.changed.filter((column) => fields.includes(column))
+    if (payload.soft !== undefined) data['soft'] = payload.soft
+    return data
   }
   if (event.fields !== undefined && isPlainObject(payload)) return pick(payload, event.fields)
   return payload

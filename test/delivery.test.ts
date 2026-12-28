@@ -80,13 +80,21 @@ describe('sending', () => {
     expect(fx.http.recorded().map((r) => r.url)).toEqual(['https://a.example.com/in'])
   })
 
-  it('is idempotent per event id', async () => {
+  it('is idempotent per idempotencyKey', async () => {
     const fx = await webhooksApp()
     await endpoint(fx)
     const id = '0193b2a4-c0de-7000-8000-00000000000a'
-    const first = await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }, { id }))
-    const again = await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }, { id }))
-    expect(first).toEqual({ messageId: 'msg_0193b2a4c0de7000800000000000000a', deliveries: 1 })
+    const first = await fx.inApp(() =>
+      fx.service().send('invoice.paid', { id: 1 }, { idempotencyKey: id }),
+    )
+    const again = await fx.inApp(() =>
+      fx.service().send('invoice.paid', { id: 1 }, { idempotencyKey: id }),
+    )
+    expect(first).toEqual({
+      messageId: 'msg_0193b2a4c0de7000800000000000000a',
+      deliveries: 1,
+      deferred: 0,
+    })
     expect(again.deliveries).toBe(0)
     expect(await deliveries(fx)).toHaveLength(1)
     expect(fx.http.recorded()).toHaveLength(1)

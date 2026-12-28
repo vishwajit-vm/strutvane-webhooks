@@ -168,6 +168,7 @@ export const ISSUE_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
   url_port_not_allowed:
     'The :attribute uses a port webhooks may not reach (allowed ports: endpoints.ports in config/webhooks.ts).',
   unknown_event: 'This event is not in the catalogue.',
+  event_not_permitted: 'You may not subscribe endpoints to this event.',
   duplicate: 'This value is listed twice.',
   nothing_to_change: 'Give at least one field to change.',
 })

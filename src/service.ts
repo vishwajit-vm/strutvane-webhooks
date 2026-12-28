@@ -2,7 +2,14 @@
  * `WebhookService`: everything the package does, behind one class the provider builds once.
  *
  * - **Sending** (`send`, and the event-bus bridge `handleEvent`): one pending delivery per enabled
- *   endpoint of the tenant subscribed to the event, then one queue job per delivery.
+ *   endpoint of the tenant subscribed to the event, then queue jobs only for the tenant's free
+ *   in-flight capacity (the rest wait deferred and are handed on as attempts finish). A job
+ *   carries only `{ deliveryId, tenantId }`.
+ * - **Guarantees:** `send()` called inside the transaction that makes the change is the
+ *   guaranteed path (the delivery rows commit or roll back with it; jobs go out after commit).
+ *   Bridged events are **at most once** until the framework's outbox ships (RFC-0006, gap 14): an
+ *   event emitted after a commit is lost if the process dies before the listener's insert
+ *   commits.
  * - **Delivering** (`deliver`, the job's body, and `sweep`, the `webhooks:retry` command): claim,
  *   sign, send through the SSRF-guarded client, record the attempt, decide what is next.
  * - **Managing** endpoints and deliveries for the admin API.
@@ -22,13 +29,13 @@
  * @module
  */
 import type { HttpClient } from '@strutvane/framework'
-import type { DomainEvent, Logger } from '@strutvane/framework/contracts'
+import type { Actor, DomainEvent, Logger, PermissionProvider } from '@strutvane/framework/contracts'
 import { currentTenant, runWithTenant, sql } from '@strutvane/framework/database'
 import { configError, errorFields, issue, WebhooksError } from './errors.ts'
 import type { ReceiptStore } from './incoming/receipts.ts'
 import { createWebhookVerifier, type WebhookVerifier } from './incoming/verifier.ts'
 import { type EndpointDraft, type EndpointPatch, MAX_SUBSCRIPTIONS } from './input.ts'
-import { ENDPOINT_DISABLED_EVENT, messageIdFor, PING_EVENT } from './names.ts'
+import { ENDPOINT_DISABLED_EVENT, isTenantId, messageIdFor, PING_EVENT } from './names.ts'
 import { buildBody, dataFor } from './payload.ts'
 import { type AttemptVerdict, type DisableReason, nextDelaySeconds } from './retry.ts'
 import type { SecretBox } from './secrets.ts'
@@ -69,6 +76,22 @@ export const MAX_ATTEMPTS_LISTED = 100
 export const SWEEP_LIMIT = 100
 
 /**
+ * How long the event-bus bridge trusts its per-process cache of a tenant's subscribed events
+ * (RFC-0035 §3: at most 30 s). A write by this process clears the tenant's entry at once; a write
+ * by another process is seen within this time.
+ */
+export const SUBSCRIPTION_CACHE_MS = 30_000
+
+/** The most tenants the subscription cache holds (the oldest entry goes first). */
+export const MAX_CACHED_TENANTS = 10_000
+
+/**
+ * The event-bus listener's budget: the bus awaits its listeners, so a slower listener holds up
+ * the code that emitted the event, and is logged as a warning.
+ */
+export const LISTENER_BUDGET_MS = 50
+
+/**
  * The event bus as this package uses it (the framework's `EventBus`, untyped by event name).
  *
  * @example
@@ -103,12 +126,17 @@ export interface WebhookServiceOptions {
   readonly bus: () => WebhookBus | undefined
   readonly jobs: DeliveryJobs
   readonly now: () => number
-  /** A new UUID, for an event sent without an id. */
+  /** A new UUIDv7, the message id's source for a `send()` without an `idempotencyKey`. */
   readonly ids: () => string
   readonly logger: Logger
   readonly tenancy: boolean
   /** The replay store for incoming webhooks. */
   readonly receipts: () => ReceiptStore
+  /**
+   * The app's `PermissionProvider` (`PermissionProviderToken`), for catalogue events that name a
+   * `permission`; `undefined` when none is bound (such events can't be subscribed to then).
+   */
+  readonly permissions?: () => PermissionProvider | undefined
   /** Jitter source (tests pass a fixed one). Default `Math.random`. */
   readonly random?: () => number
 }
@@ -193,6 +221,30 @@ export interface EndpointWithSecret {
 }
 
 /**
+ * Options of {@link WebhookService.send}.
+ *
+ * @example
+ * const options: SendOptions = { idempotencyKey: `invoice-paid:${invoice.id}` }
+ */
+export interface SendOptions {
+  /**
+   * Gives the message id (`msg_` + its hex when it is a UUID, else the first 32 hex digits of its
+   * SHA-256), so an app's own retry of the same send never delivers twice to an endpoint. Without
+   * it the message id is a fresh UUIDv7 (every call is a new message).
+   */
+  readonly idempotencyKey?: string
+  /**
+   * The tenant to send in, for code that runs outside one (a console command, a job without a
+   * tenant) in a tenancy app. A UUID; refused when it differs from the tenant the code already
+   * runs in, or when a transaction is open (the switch can't happen inside it). Ignored without
+   * tenancy.
+   */
+  readonly tenantId?: string
+  /** When the event happened (ISO 8601), the payload's `timestamp`. Default: now. */
+  readonly occurredAt?: string
+}
+
+/**
  * What `send()` did.
  *
  * @example
@@ -200,8 +252,22 @@ export interface EndpointWithSecret {
  */
 export interface SendResult {
   readonly messageId: string
-  /** New deliveries (endpoints that already had this message are not counted again). */
+  /**
+   * New deliveries (endpoints that already had this message are not counted again), deferred
+   * ones included.
+   */
   readonly deliveries: number
+  /**
+   * Of those, how many wait for the tenant's in-flight capacity (inserted deferred, without a
+   * job; handed on as attempts finish).
+   */
+  readonly deferred: number
+}
+
+/** One entry of the subscription cache: a tenant's subscribed events, until `expires`. */
+interface CachedSubscriptions {
+  readonly events: ReadonlySet<string>
+  readonly expires: number
 }
 
 /** What one sweep did. */
@@ -221,6 +287,10 @@ export interface SweepResult {
 export class WebhookService {
   readonly #o: WebhookServiceOptions
   readonly #verifiers = new Map<string, WebhookVerifier>()
+  /** Tenant (`''` without tenancy) → its subscribed events, for the event-bus bridge. */
+  readonly #subscriptions = new Map<string, CachedSubscriptions>()
+  /** Moves on every endpoint write, so a read that raced with the write isn't cached. */
+  #generation = 0
 
   constructor(options: WebhookServiceOptions) {
     this.#o = options
@@ -266,92 +336,278 @@ export class WebhookService {
   /**
    * Send `event` with `data` to every enabled endpoint of the current tenant subscribed to it.
    * Only events in the catalogue may be sent, and only the catalogue's `fields` of `data` leave
-   * the app. Idempotent per `options.id`: the same id never creates a second delivery for an
-   * endpoint.
+   * the app.
    *
-   * @throws WebhooksError `webhooks_unknown_event`, `webhooks_tenant_required` (tenancy on, no
-   * tenant), `webhooks_invalid_payload`, `webhooks_payload_too_large`, `webhooks_unavailable`
+   * **The guaranteed path:** call it inside the transaction that makes the change. The delivery
+   * rows commit or roll back with it, and the jobs are dispatched after the commit; a crash
+   * before the commit loses the change and the deliveries together, never one without the other.
+   * (Events bridged from the event bus are at most once until the framework's outbox ships.)
+   *
+   * Idempotent per `options.idempotencyKey`: the same key never creates a second delivery for an
+   * endpoint. Without it every call is a new message (a fresh UUIDv7).
+   *
+   * @throws WebhooksError `webhooks_unknown_event`, `webhooks_tenant_required` (tenancy on and no
+   * tenant: neither a current one nor a valid `tenantId`, or a `tenantId` that differs from the
+   * current tenant or would need a switch inside an open transaction), `webhooks_invalid_payload`,
+   * `webhooks_payload_too_large`, `webhooks_unavailable`
    * @example
-   * await webhooks().send('invoice.paid', { id: invoice.id, total: invoice.total })
+   * await webhooks().send('invoice.paid', { id: invoice.id, total: invoice.total }, {
+   *   idempotencyKey: `invoice-paid:${invoice.id}`,
+   * })
    */
-  async send(
-    event: string,
-    data: unknown,
-    options: { readonly id?: string; readonly occurredAt?: string } = {},
-  ): Promise<SendResult> {
-    const settings = this.#o.settings
-    if (!Object.hasOwn(settings.events, event))
+  async send(event: string, data: unknown, options: SendOptions = {}): Promise<SendResult> {
+    const definition = this.#definition(event)
+    if (definition === undefined)
       throw new WebhooksError('webhooks_unknown_event', {
         message: 'This event is not in the webhook catalogue (config/webhooks.ts events).',
       })
-    const definition = settings.events[event] as EventSettings
-    return this.#enqueue(event, dataFor(definition, data), options, () =>
-      this.#o.store.subscribed(event),
-    )
+    const messageId = messageIdFor(options.idempotencyKey ?? this.#o.ids())
+    const work = (): Promise<SendResult> =>
+      this.#enqueue(
+        event,
+        dataFor(definition, data),
+        { messageId, occurredAt: options.occurredAt },
+        () => this.#o.store.subscribed(event),
+      )
+    const target = this.#sendTenant(options.tenantId)
+    return target === undefined ? work() : runWithTenant(target, work)
   }
 
   /**
-   * The event-bus bridge: an event listed in the catalogue (with `listen`) is sent in the tenant
-   * it was emitted in: its `tenantId`, else the tenant the emitting code runs in (the bus calls
-   * listeners in the emitter's context, and `bus.emit` does not copy the context's tenant onto
-   * the event). In a tenancy app an event with neither is skipped (logged): there is no team
-   * whose endpoints it could go to.
+   * The tenant `send()` must switch to for `requested` (its `tenantId` option), or `undefined` to
+   * stay where it runs. Fails closed: a malformed id, a different tenant than the current one, or
+   * a switch inside an open transaction (which began in no tenant) is `webhooks_tenant_required`.
+   */
+  #sendTenant(requested: string | undefined): string | undefined {
+    if (!this.#o.tenancy || requested === undefined) return undefined
+    if (!isTenantId(requested))
+      throw new WebhooksError('webhooks_tenant_required', {
+        message: 'The tenantId option of send() must be a tenant id (a UUID).',
+        hint: 'Pass the id of a row in your tenants table, or call send() inside the tenant.',
+      })
+    const target = requested.toLowerCase()
+    const current = currentTenant()
+    if (current === target) return undefined
+    if (current !== undefined)
+      throw new WebhooksError('webhooks_tenant_required', {
+        message: 'The tenantId option of send() differs from the tenant this code runs in.',
+        hint: 'Leave tenantId out inside a tenant, or call send() outside runWithTenant.',
+      })
+    if (this.#o.store.inTransaction())
+      throw new WebhooksError('webhooks_tenant_required', {
+        message: 'send() can’t switch to the tenantId option inside an open transaction.',
+        hint: 'Start the transaction inside runWithTenant(tenantId, …) and call send() there.',
+      })
+    return target
+  }
+
+  /** The catalogue entry for `event`, or `undefined` when it isn't listed. */
+  #definition(event: string): EventSettings | undefined {
+    const events = this.#o.settings.events
+    return Object.hasOwn(events, event) ? events[event] : undefined
+  }
+
+  /**
+   * The event-bus bridge, for every catalogue event with `listen` (RFC-0035 §3). **At most once**
+   * until the framework's outbox ships: an event emitted after a commit is lost if the process
+   * dies before this listener's insert commits. For guaranteed delivery the app calls `send()`
+   * inside the transaction that makes the change.
+   *
+   * - **Message id:** from `event.idempotencyKey` (the event id unless the emitter set one), so an
+   *   emitter's retry with the same key creates no second delivery; `occurredAt` becomes the
+   *   payload's timestamp.
+   * - **Tenant** (tenancy apps): the event's `tenantId`; with the catalogue's `tenant: 'context'`,
+   *   else the tenant the emitting code runs in. An event without a tenant is not delivered
+   *   (debug log); one whose `tenantId` differs from the context's is not delivered (warning,
+   *   names only). The switch to the event's tenant happens only while no transaction is open.
+   * - **Cost:** a per-process cache of each tenant's subscribed events (at most
+   *   {@link SUBSCRIPTION_CACHE_MS}, cleared by this process's endpoint writes), so an event no
+   *   endpoint wants costs no query. A listener slower than {@link LISTENER_BUDGET_MS} is logged.
+   * - **Errors** are caught and logged by name and code: a webhook failure never breaks the code
+   *   that emitted the event.
    *
    * @example
    * bus.on('invoice.paid', (event) => service.handleEvent(event))
    */
   async handleEvent(event: DomainEvent): Promise<void> {
-    const tenant = event.tenantId ?? currentTenant()
-    if (this.#o.tenancy && tenant === undefined) {
-      this.#o.logger.debug('webhooks: an event without a tenant was not sent', {
-        event: event.type,
-        hint: 'Emit the event inside the tenant (runWithTenant) or with { tenantId }.',
-      })
-      return
-    }
-    const run = (): Promise<SendResult> =>
-      this.send(event.type, event.payload, { id: event.id, occurredAt: event.occurredAt })
+    const started = this.#o.now()
     try {
-      await (tenant === undefined ? run() : runWithTenant(tenant, run))
+      await this.#bridge(event)
     } catch (error) {
-      // A listener error must not fail the code that emitted the event; it is logged instead.
       this.#o.logger.error('webhooks: an event could not be queued for delivery', {
         event: event.type,
         ...errorFields(error),
       })
+    } finally {
+      const ms = this.#o.now() - started
+      if (ms > LISTENER_BUDGET_MS)
+        this.#o.logger.warn('webhooks: the event listener took longer than its budget', {
+          event: event.type,
+          ms,
+          budgetMs: LISTENER_BUDGET_MS,
+          hint: 'Use a real queue connection (not sync), so deliveries run in the workers.',
+        })
     }
   }
 
+  async #bridge(event: DomainEvent): Promise<void> {
+    const definition = this.#definition(event.type)
+    if (definition === undefined) return
+    const decided = this.#eventTenant(event, definition)
+    if (decided === null) return
+    const key =
+      typeof event.idempotencyKey === 'string' && event.idempotencyKey !== ''
+        ? event.idempotencyKey
+        : event.id
+    const run = async (): Promise<void> => {
+      this.#ready()
+      if (!(await this.#subscribes(event.type))) return
+      await this.#enqueue(
+        event.type,
+        dataFor(definition, event.payload),
+        { messageId: messageIdFor(String(key)), occurredAt: event.occurredAt },
+        () => this.#o.store.subscribed(event.type),
+      )
+    }
+    if (decided === undefined || decided === currentTenant()) return run()
+    if (this.#o.store.inTransaction()) {
+      this.#o.logger.warn(
+        'webhooks: an event was not sent (its tenant differs inside a transaction)',
+        {
+          event: event.type,
+          hint: 'Emit tenant events inside their tenant (runWithTenant), or after the transaction.',
+        },
+      )
+      return
+    }
+    return runWithTenant(decided, run)
+  }
+
+  /**
+   * The tenant a bridged event is delivered in (RFC-0035 §3): a tenant id, `undefined` without
+   * tenancy (the app's endpoints), or `null` when it is not delivered (logged).
+   */
+  #eventTenant(event: DomainEvent, definition: EventSettings): string | undefined | null {
+    if (!this.#o.tenancy) return undefined
+    const context = currentTenant()
+    const own = event.tenantId
+    if (own !== undefined) {
+      if (!isTenantId(own)) {
+        this.#o.logger.warn('webhooks: an event with a malformed tenant id was not sent', {
+          event: event.type,
+        })
+        return null
+      }
+      const tenant = own.toLowerCase()
+      if (context !== undefined && context !== tenant) {
+        this.#o.logger.warn(
+          'webhooks: an event was not sent (its tenant differs from the tenant it was emitted in)',
+          { event: event.type },
+        )
+        return null
+      }
+      return tenant
+    }
+    if (definition.tenant === 'context' && context !== undefined) return context
+    this.#o.logger.debug('webhooks: an event without a tenant was not sent', {
+      event: event.type,
+      hint:
+        definition.tenant === 'context'
+          ? 'Emit the event inside the tenant (runWithTenant) or with { tenantId }.'
+          : "Emit the event with { tenantId }, or set tenant: 'context' on it in config/webhooks.ts.",
+    })
+    return null
+  }
+
+  /**
+   * Does any enabled endpoint of the current tenant subscribe to `event`? From the per-process
+   * cache while it is fresh (see {@link SUBSCRIPTION_CACHE_MS}), else one query that refills it.
+   */
+  async #subscribes(event: string): Promise<boolean> {
+    const key = currentTenant() ?? ''
+    const now = this.#o.now()
+    const cached = this.#subscriptions.get(key)
+    if (cached !== undefined && cached.expires > now) return cached.events.has(event)
+    const generation = this.#generation
+    const events = await this.#o.store.subscribedEvents()
+    // An endpoint write while the query ran may have made the answer stale: use it, don't keep it.
+    if (generation === this.#generation) {
+      this.#subscriptions.delete(key)
+      if (this.#subscriptions.size >= MAX_CACHED_TENANTS) {
+        const oldest = this.#subscriptions.keys().next()
+        if (oldest.done !== true) this.#subscriptions.delete(oldest.value)
+      }
+      this.#subscriptions.set(key, { events, expires: now + SUBSCRIPTION_CACHE_MS })
+    }
+    return events.has(event)
+  }
+
+  /** This process changed the current tenant's endpoints: drop its cached subscriptions. */
+  #forgetSubscriptions(): void {
+    this.#generation += 1
+    this.#subscriptions.delete(currentTenant() ?? '')
+  }
+
+  /**
+   * Insert one delivery per target endpoint in one transaction, then queue jobs for the tenant's
+   * free in-flight capacity only (RFC-0035 §6.1 step 2, §6.6). With a queue that holds delayed
+   * jobs and a cap in force, the deliveries past the free capacity are inserted deferred: no job,
+   * handed a slot as attempts finish, the sweep as backstop. So a burst never puts more than a
+   * cap's worth of jobs on the queue per tenant. On the sync connection (or without a queue)
+   * deliveries run inline one after another and the claim-time cap applies instead.
+   */
   async #enqueue(
     event: string,
     data: unknown,
-    options: { readonly id?: string; readonly occurredAt?: string },
+    options: { readonly messageId: string; readonly occurredAt?: string | undefined },
     targets: () => Promise<StoredEndpoint[]>,
   ): Promise<SendResult> {
     this.#ready()
+    const { store } = this.#o
     const now = this.#o.now()
     const occurredAt =
       options.occurredAt !== undefined && !Number.isNaN(Date.parse(options.occurredAt))
         ? new Date(options.occurredAt).toISOString()
         : new Date(now).toISOString()
-    const messageId = messageIdFor(options.id ?? this.#o.ids())
+    const messageId = options.messageId
     const body = buildBody(event, occurredAt, data, this.#o.settings.delivery.maxPayloadBytes)
     const endpoints = await targets()
-    const created: string[] = []
-    await this.#o.store.transaction(async () => {
+    const cap = this.#cap()
+    const limited = cap > 0 && this.#o.jobs.delays()
+    const queued: string[] = []
+    let deferred = 0
+    await store.transaction(async () => {
+      // Precision: exact on SQLite (one writer); two simultaneous sends on PostgreSQL or MySQL can
+      // each see the same free capacity. A fairness bound, like the claim-time cap.
+      let free =
+        limited && endpoints.length > 0
+          ? Math.max(0, cap - (await store.inFlight(now)))
+          : Number.POSITIVE_INFINITY
       for (const endpoint of endpoints) {
-        const delivery = await this.#o.store.insertDelivery({
+        const wait = free <= 0
+        const delivery = await store.insertDelivery({
           endpointId: endpoint.id,
           event,
           messageId,
           payload: body,
           now,
+          ...(wait ? { deferredUntil: now + this.#deferMs() } : {}),
         })
-        if (delivery !== undefined) created.push(delivery.id)
+        if (delivery === undefined) continue
+        if (wait) deferred += 1
+        else {
+          queued.push(delivery.id)
+          free -= 1
+        }
       }
     })
-    for (const id of created) await this.#dispatch(id)
-    return { messageId, deliveries: created.length }
+    for (const id of queued) await this.#dispatch(id)
+    if (deferred > 0)
+      this.#o.logger.debug('webhooks: deliveries were deferred (tenant at its in-flight cap)', {
+        event,
+        deferred,
+      })
+    return { messageId, deliveries: queued.length + deferred, deferred }
   }
 
   async #dispatch(id: string): Promise<void> {
@@ -495,12 +751,21 @@ export class WebhookService {
   async #deferOverCap(id: string, now: number): Promise<void> {
     // No job is queued here (a job per waiting delivery would flood the shared queue): a finished
     // attempt hands its slot to the oldest deferred delivery, and the sweep is the backstop.
-    const seconds = DEFER_SECONDS + Math.floor((this.#o.random ?? Math.random)() * DEFER_SECONDS)
-    if (!(await this.#o.store.defer(id, now, now + seconds * 1000))) return
+    const waitMs = this.#deferMs()
+    if (!(await this.#o.store.defer(id, now, now + waitMs))) return
     this.#o.logger.debug('webhooks: a delivery was deferred (tenant at its in-flight cap)', {
       delivery: id,
-      seconds,
+      seconds: waitMs / 1000,
     })
+  }
+
+  /**
+   * How long a deferred delivery waits for the sweep when no finished attempt hands it a slot
+   * first: {@link DEFER_SECONDS} to twice that, jittered so a deferred burst doesn't come due at
+   * one instant.
+   */
+  #deferMs(): number {
+    return (DEFER_SECONDS + Math.floor((this.#o.random ?? Math.random)() * DEFER_SECONDS)) * 1000
   }
 
   /** The secrets to sign with: the current one, then the previous one while it overlaps. */
@@ -592,6 +857,7 @@ export class WebhookService {
   async #disable(endpointId: string, reason: DisableReason, now: number): Promise<boolean> {
     const { store, logger } = this.#o
     if (!(await store.disableEndpoint(endpointId, reason, now))) return false
+    this.#forgetSubscriptions()
     const cancelled = await store.cancelPending(endpointId, now)
     logger.warn('webhooks: an endpoint was disabled', { endpoint: endpointId, reason, cancelled })
     const bus = this.#o.bus()
@@ -666,16 +932,75 @@ export class WebhookService {
   // ---- managing ---------------------------------------------------------------------------
 
   /**
-   * The catalogue, for the admin API (names and descriptions; never field lists).
+   * The catalogue events `actor` may subscribe to, for the admin API (names and descriptions;
+   * never field lists or permission names). An event that names a `permission` is listed only
+   * when the app's `PermissionProvider` allows it to `actor`.
    *
    * @example
-   * service.catalogue() // [{ name: 'invoice.paid', description: 'An invoice was paid' }]
+   * await service.catalogue(ctx.user) // [{ name: 'invoice.paid', description: 'An invoice was paid' }]
    */
-  catalogue(): { readonly name: string; readonly description: string }[] {
-    return Object.values(this.#o.settings.events).map((event) => ({
-      name: event.name,
-      description: event.description,
-    }))
+  async catalogue(
+    actor: Actor | null,
+  ): Promise<{ readonly name: string; readonly description: string }[]> {
+    const decisions = new Map<string, Promise<boolean>>()
+    const listed: { readonly name: string; readonly description: string }[] = []
+    for (const event of Object.values(this.#o.settings.events))
+      if (await this.#maySubscribe(actor, event, decisions))
+        listed.push({ name: event.name, description: event.description })
+    return listed
+  }
+
+  /**
+   * The events of `events` that `actor` may **not** subscribe an endpoint to (their catalogue
+   * entry names a `permission` the app's `PermissionProvider` doesn't grant, or no provider is
+   * bound). The admin API turns each into an `event_not_permitted` issue. Events not in the
+   * catalogue are left to the validation (`unknown_event`).
+   *
+   * @example
+   * await service.notPermitted(ctx.user, ['invoice.paid', 'audit.logged']) // ['audit.logged']
+   */
+  async notPermitted(actor: Actor | null, events: readonly string[]): Promise<string[]> {
+    const decisions = new Map<string, Promise<boolean>>()
+    const refused: string[] = []
+    for (const name of events) {
+      const event = this.#definition(name)
+      if (event !== undefined && !(await this.#maySubscribe(actor, event, decisions)))
+        refused.push(name)
+    }
+    return refused
+  }
+
+  /**
+   * May `actor` subscribe to `event`? Without a `permission`: yes. With one: only when the bound
+   * `PermissionProvider` answers `allowed: true`; no provider, a throw or anything else denies
+   * (logged by name and code). `decisions` asks the provider once per permission per call.
+   */
+  #maySubscribe(
+    actor: Actor | null,
+    event: EventSettings,
+    decisions: Map<string, Promise<boolean>>,
+  ): Promise<boolean> {
+    const permission = event.permission
+    if (permission === undefined) return Promise.resolve(true)
+    let decision = decisions.get(permission)
+    if (decision === undefined) {
+      const provider = this.#o.permissions?.()
+      decision =
+        provider === undefined
+          ? Promise.resolve(false)
+          : provider.can(actor, permission).then(
+              (answer) => answer.allowed === true,
+              (error: unknown) => {
+                this.#o.logger.warn('webhooks: a permission check failed (denied)', {
+                  permission,
+                  ...errorFields(error),
+                })
+                return false
+              },
+            )
+      decisions.set(permission, decision)
+    }
+    return decision
   }
 
   /**
@@ -715,6 +1040,7 @@ export class WebhookService {
         now,
       })
       if (endpoint === undefined) continue
+      this.#forgetSubscriptions()
       return { endpoint: endpointView(endpoint), secret }
     }
     throw new WebhooksError('webhooks_conflict', {
@@ -773,6 +1099,7 @@ export class WebhookService {
     }
     if (Object.keys(changes).length > 0 && !(await store.updateEndpoint(id, changes, now)))
       throw new WebhooksError('webhooks_not_found')
+    this.#forgetSubscriptions()
     if (patch.enabled === false) await this.#disable(id, 'manual', now)
     return this.#mustFind(id)
   }
@@ -815,6 +1142,8 @@ export class WebhookService {
         message: 'The secret was rotated at the same time by another request. Rotate again.',
       })
     }
+    // Rotating can re-enable an endpoint (secret_unreadable).
+    this.#forgetSubscriptions()
     return { endpoint: await this.#mustFind(id), secret }
   }
 
@@ -828,6 +1157,7 @@ export class WebhookService {
   async deleteEndpoint(id: string): Promise<void> {
     this.#ready()
     if (!(await this.#o.store.deleteEndpoint(id))) throw new WebhooksError('webhooks_not_found')
+    this.#forgetSubscriptions()
   }
 
   /**
@@ -852,7 +1182,12 @@ export class WebhookService {
     const last = await this.#o.store.lastQueuedAt(endpoint.id, PING_EVENT)
     if (last !== undefined && this.#o.now() - last < PING_COOLDOWN_MS)
       throw new WebhooksError('webhooks_rate_limited')
-    return this.#enqueue(PING_EVENT, { endpointId: endpoint.id }, {}, async () => [endpoint])
+    return this.#enqueue(
+      PING_EVENT,
+      { endpointId: endpoint.id },
+      { messageId: messageIdFor(this.#o.ids()) },
+      async () => [endpoint],
+    )
   }
 
   /** A page of the tenant's deliveries, newest first. */

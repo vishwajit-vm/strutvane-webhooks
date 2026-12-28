@@ -309,8 +309,15 @@ describe('payloads', () => {
     description: '',
     fields,
     listen: true,
+    permission: undefined,
+    tenant: 'event',
   })
-  const model = { table: 'posts', key: 3, record: { id: 3, title: 'Hi', password: 'hash' } }
+  const model = {
+    table: 'posts',
+    model: 'Post',
+    key: 3,
+    record: { id: 3, title: 'Hi', password: 'hash' },
+  }
 
   it('sends only the listed fields of a model event, or only its id', () => {
     expect(isModelPayload(model)).toBe(true)
@@ -447,7 +454,7 @@ describe('settings', () => {
       timeoutMs: 15_000,
       maxAttempts: 10,
       maxPayloadBytes: 65_536,
-      queue: 'default',
+      queue: 'webhooks',
     })
     expect(settings.endpoints).toMatchObject({
       maxPerTenant: 25,
@@ -476,6 +483,8 @@ describe('settings', () => {
       description: 'Paid',
       fields: ['id'],
       listen: false,
+      permission: undefined,
+      tenant: 'event',
     })
     expect(settings.events['post.created']?.listen).toBe(true)
     expect(settings.incoming['billing']).toEqual({

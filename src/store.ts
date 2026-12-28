@@ -196,6 +196,15 @@ export class WebhookStore {
     return this.#endpoints.transaction(work)
   }
 
+  /**
+   * Is a transaction open on the app's connection right now? The package switches tenants
+   * (`runWithTenant`) only while none is: a transaction begun in one tenant must not run another
+   * tenant's statements (RFC-0035 §3).
+   */
+  inTransaction(): boolean {
+    return this.#endpoints.connection().inTransaction()
+  }
+
   // ---- endpoints --------------------------------------------------------------------------
 
   /** How many endpoints the tenant has. */
@@ -320,6 +329,25 @@ export class WebhookStore {
   }
 
   /**
+   * Every event the tenant's enabled endpoints subscribe to: the event-bus bridge's per-process
+   * cache reads this once per tenant and TTL, so an event no endpoint wants costs no query per
+   * emit. Only the `events` column is read (the rows also hold the sealed secrets).
+   */
+  async subscribedEvents(): Promise<Set<string>> {
+    const model = this.#endpoints
+    const tenant = tenantCondition(model, this.#tenant())
+    const result = await runStatement(
+      model,
+      'webhooks: read the subscribed events',
+      sql`SELECT ${sql.id('events')} FROM ${sql.id(ENDPOINTS_TABLE)} WHERE ${tenant.where}${sql.id('disabled_reason')} IS NULL`,
+      tenant.options,
+    )
+    const subscribed = new Set<string>()
+    for (const row of result.rows) for (const event of events(row['events'])) subscribed.add(event)
+    return subscribed
+  }
+
+  /**
    * Change an endpoint, atomically and only if it exists in the tenant (with `extra`, only while
    * that holds too). `true` when this call changed it.
    */
@@ -437,8 +465,32 @@ export class WebhookStore {
   }
 
   /**
+   * How many of the tenant's deliveries hold or are about to take an in-flight slot: claimed
+   * (`sending` with a live claim) plus `pending`, due and not deferred (a job for each is on the
+   * queue, or the sweep will send it). Creation dispatches jobs only for the cap minus this, so
+   * repeated bursts never queue more than a cap's worth of jobs per tenant (RFC-0035 §6.6).
+   */
+  async inFlight(now: number): Promise<number> {
+    const claimed = await this.#deliveries
+      .query()
+      .where('status', 'sending')
+      .where('claimed_until', '>=', now)
+      .count()
+    const queued = await this.#deliveries
+      .query()
+      .where('status', 'pending')
+      .where('next_attempt_at', '<=', now)
+      .whereNull('deferred_at')
+      .count()
+    return claimed + queued
+  }
+
+  /**
    * Insert a pending delivery. `undefined` when this endpoint already has this message (a
    * redelivered event): the unique `(endpoint_id, message_id)` index makes sending idempotent.
+   * With `deferredUntil` it is inserted deferred (the tenant had no free in-flight capacity): it
+   * gets no job, a finished attempt hands it a slot (`takeDeferred`), and the sweep is the
+   * backstop from `deferredUntil` on.
    *
    * The insert runs in its own (nested) transaction, a SAVEPOINT inside the caller's: on
    * PostgreSQL a unique violation aborts the whole transaction otherwise, and the next endpoint's
@@ -450,6 +502,7 @@ export class WebhookStore {
     readonly messageId: string
     readonly payload: string
     readonly now: number
+    readonly deferredUntil?: number
   }): Promise<StoredDelivery | undefined> {
     try {
       const row = await this.transaction(() =>
@@ -460,7 +513,8 @@ export class WebhookStore {
           payload: values.payload,
           status: 'pending',
           attempts: 0,
-          next_attempt_at: values.now,
+          next_attempt_at: values.deferredUntil ?? values.now,
+          deferred_at: values.deferredUntil === undefined ? null : values.now,
           claimed_until: null,
           last_status: null,
           last_error: null,

@@ -8,12 +8,17 @@
  *   (CSRF for unsafe session requests, `throttle:api`). Incoming webhooks are routes the app adds
  *   itself, with `verifiedWebhook()`.
  * - **Container tokens:** consumes `EncrypterToken`, `QueueManagerToken`,
- *   `EventBusToken`, `PolicyRegistryToken`, `ScreenRegistryToken`, `LoggerToken`, `ClockToken`;
+ *   `EventBusToken`, `PolicyRegistryToken`, `ScreenRegistryToken`, `LoggerToken`, `ClockToken`,
+ *   `PermissionProviderToken` (catalogue events that name a `permission`);
  *   provides `WebhookServiceToken`, `ReceiptStoreToken` (the database store, unless the app
  *   bound its own in `register()`) and reads `WebhookHttpClientToken` when bound (else its own
  *   client: never the app's `HttpClientToken`, whose allow list is not the teams').
  * - **Domain events:** listens to every catalogue event with `listen` (default), emits
- *   `webhooks.endpoint.disabled`.
+ *   `webhooks.endpoint.disabled`. Bridged events are at most once until the framework's outbox
+ *   ships; `webhooks().send()` inside the app's transaction is the guaranteed path.
+ * - **Queue:** the `webhooks.deliver` job on `delivery.queue` (default `webhooks`). Its payload is
+ *   only `{ deliveryId, tenantId }` (never the body, URL or secret), and it runs the delivery
+ *   inside that tenant.
  * - **Commands and schedule:** `webhooks:retry` (every minute), `webhooks:prune` (daily). With
  *   tenancy on they visit every tenant that registered an endpoint (`webhook_tenants`).
  * - **Screens:** the endpoints and deliveries screens for `@strutvane/ui` (framework 0.5).
@@ -44,17 +49,18 @@ import {
   EventBusToken,
   IdGeneratorToken,
   LoggerToken,
+  PermissionProviderToken,
   ScreenRegistryToken,
   uuidv7,
 } from '@strutvane/framework/core'
-import { currentTenant } from '@strutvane/framework/database'
+import { currentTenant, runWithTenant } from '@strutvane/framework/database'
 import { defineJob, QueueManagerToken } from '@strutvane/framework/queue'
 import { createDeliveryClient } from './client.ts'
 import { webhookCommands } from './commands.ts'
 import { createHandlers, type WebhookHandlers } from './http/handlers.ts'
 import { DatabaseReceiptStore } from './incoming/receipts.ts'
 import { WEBHOOKS_MESSAGES_EN } from './messages.ts'
-import { DELIVER_JOB } from './names.ts'
+import { DELIVER_JOB, isTenantId } from './names.ts'
 import { WEBHOOKS_PACKAGE, webhookScreens } from './screens.ts'
 import { SecretBox } from './secrets.ts'
 import { type DeliveryJobs, type WebhookBus, WebhookService } from './service.ts'
@@ -174,19 +180,28 @@ export class WebhooksServiceProvider extends ServiceProvider {
       container.value(ReceiptStoreToken, new DatabaseReceiptStore())
     const clock = container.make(ClockToken)
     const queue = container.has(QueueManagerToken) ? container.make(QueueManagerToken) : undefined
-    const job = defineJob<{ readonly id: string }>({
+    const deliveryLogger = logger
+    const job = defineJob<DeliveryJobData>({
       name: DELIVER_JOB,
       // The package keeps its own schedule (Retry-After, the endpoint's state, the attempt log),
       // so the queue never retries an attempt by itself.
       tries: 1,
       timeout: Math.ceil(settings.delivery.timeoutMs / 1000) + 30,
-      async handle(data) {
-        await app.make(WebhookServiceToken).deliver(String(data.id))
+      async handle(data, ctx) {
+        await runDeliveryJob(data, ctx.tenantId, {
+          tenancy,
+          logger: deliveryLogger,
+          deliver: (id) => app.make(WebhookServiceToken).deliver(id),
+        })
       },
     })
     queue?.jobs.register(job)
     const call = (id: string) => {
-      let next = job.with({ id })
+      // Ids only: the body, the URL and the secret stay in the database, never on the queue.
+      const tenant = currentTenant()
+      let next = job.with(
+        tenant === undefined ? { deliveryId: id } : { deliveryId: id, tenantId: tenant },
+      )
       if (settings.delivery.connection !== undefined)
         next = next.onConnection(settings.delivery.connection)
       return next.onQueue(settings.delivery.queue)
@@ -226,6 +241,8 @@ export class WebhooksServiceProvider extends ServiceProvider {
       logger,
       tenancy,
       receipts: () => app.make(ReceiptStoreToken),
+      permissions: () =>
+        container.has(PermissionProviderToken) ? app.make(PermissionProviderToken) : undefined,
     })
     container.value(WebhookServiceToken, service)
     if (container.has(EventBusToken)) {
@@ -247,6 +264,68 @@ export class WebhooksServiceProvider extends ServiceProvider {
 }
 
 export default WebhooksServiceProvider
+
+/**
+ * The `webhooks.deliver` job's payload: the delivery's id and its tenant, nothing else (RFC-0035
+ * §6.1 step 2). The body, the URL and the secret never travel through the queue backend.
+ *
+ * @example
+ * const data: DeliveryJobData = { deliveryId: '42', tenantId: '0193b2a4-c0de-7000-8000-00000000000a' }
+ */
+export interface DeliveryJobData {
+  readonly deliveryId: string
+  /** The tenant the delivery belongs to (tenancy apps). */
+  readonly tenantId?: string
+}
+
+/**
+ * Run one delivery job: the delivery inside the tenant its payload names. Fails closed, logged at
+ * warning level and without an attempt (the sweep still sees the delivery in its own tenant), when
+ * the payload is malformed, a tenancy app's job names no valid tenant, or the queue restored a
+ * different tenant than the payload names.
+ *
+ * @example
+ * await runDeliveryJob({ deliveryId: '42', tenantId }, ctx.tenantId, { tenancy, logger, deliver })
+ */
+export async function runDeliveryJob(
+  data: unknown,
+  restored: string | undefined,
+  options: {
+    readonly tenancy: boolean
+    readonly logger: Logger
+    readonly deliver: (deliveryId: string) => Promise<unknown>
+  },
+): Promise<void> {
+  const fields = (typeof data === 'object' && data !== null ? data : {}) as {
+    readonly deliveryId?: unknown
+    readonly tenantId?: unknown
+  }
+  const id = fields.deliveryId
+  if (typeof id !== 'string' || !/^[1-9][0-9]{0,15}$/.test(id)) {
+    options.logger.warn('webhooks: a delivery job with a malformed payload was skipped')
+    return
+  }
+  if (!options.tenancy) {
+    await options.deliver(id)
+    return
+  }
+  const tenant = fields.tenantId
+  if (!isTenantId(tenant)) {
+    options.logger.warn('webhooks: a delivery job without a valid tenant was skipped', {
+      delivery: id,
+      hint: 'webhooks:retry sends the delivery inside its tenant.',
+    })
+    return
+  }
+  const target = tenant.toLowerCase()
+  if (restored !== undefined && restored.toLowerCase() !== target) {
+    options.logger.warn('webhooks: a delivery job’s tenant differs from the queue’s; skipped', {
+      delivery: id,
+    })
+    return
+  }
+  await runWithTenant(target, () => options.deliver(id))
+}
 
 /** `config/app.ts` `url` (else `APP_URL`): its host is refused as an endpoint host. */
 function appUrlOf(app: Application): string | undefined {

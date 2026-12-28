@@ -20,6 +20,7 @@ import type { Logger } from '@strutvane/framework/contracts'
 import { runWithTenant } from '@strutvane/framework/database'
 import { errorFields, WebhooksError } from './errors.ts'
 import type { ReceiptStore } from './incoming/receipts.ts'
+import { isTenantId } from './names.ts'
 import type { WebhookService } from './service.ts'
 
 /** How long one `webhooks:retry` run keeps visiting tenants (it runs every minute). */
@@ -27,8 +28,6 @@ export const RETRY_BUDGET_MS = 45_000
 
 /** Failed tenants in a row after which a run gives up. */
 export const MAX_CONSECUTIVE_FAILURES = 3
-
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** Run work inside the app (its scope, so the ORM uses its connection). */
 export type Runner = <T>(work: () => Promise<T>) => Promise<T>
@@ -150,7 +149,7 @@ async function perTenant(
         break
       }
       // Only well-formed ids reach runWithTenant (the list is the package's own table).
-      if (!UUID.test(tenant)) {
+      if (!isTenantId(tenant)) {
         logger.debug('webhooks: skipped a malformed entry in webhook_tenants')
         continue
       }
@@ -186,8 +185,7 @@ function failIfAny(failed: number): void {
 function tenantList(value: unknown): string[] {
   const list = value === undefined ? [] : Array.isArray(value) ? value : [value]
   for (const tenant of list)
-    if (typeof tenant !== 'string' || !UUID.test(tenant))
-      throw usage('--tenant must be a tenant id (a UUID)')
+    if (!isTenantId(tenant)) throw usage('--tenant must be a tenant id (a UUID)')
   return (list as string[]).map((tenant) => tenant.toLowerCase())
 }
 

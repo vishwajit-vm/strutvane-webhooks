@@ -70,17 +70,40 @@ export function isEventName(value: unknown): value is string {
 export const MESSAGE_ID: RegExp = /^msg_[0-9a-f]{32}$/
 
 /**
- * The message id for an event id: `msg_` + the UUID's hex digits (an id that is not a UUID is
- * hashed with SHA-256 to the same shape). Stable: the same event gives the same id, so a
- * redelivered event is recognised by the unique `(endpoint_id, message_id)` index.
+ * A UUID in its canonical 8-4-4-4-12 form, any version, either case: the shape of tenant ids
+ * (ADR-0007 rule 5) and of the event ids the framework generates.
+ *
+ * @example
+ * UUID.test('0193b2a4-c0de-7000-8000-00000000000a') // true
+ */
+export const UUID: RegExp = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * Is `value` a tenant id (a UUID)? Checked before every `runWithTenant` the package makes with an
+ * id it did not get from the framework (a job payload, a `send()` option, the tenant list), so a
+ * malformed id is refused here, never deep inside the database.
+ *
+ * @example
+ * isTenantId('0193b2a4-c0de-7000-8000-00000000000a') // true
+ * isTenantId('acme') // false
+ */
+export function isTenantId(value: unknown): value is string {
+  return typeof value === 'string' && UUID.test(value)
+}
+
+/**
+ * The message id for an idempotency key (RFC-0035 §3): `msg_` + the key's hex digits when it is
+ * a UUID, else `msg_` + the first 32 hex digits of its SHA-256. Stable: the same key gives the
+ * same id, so a redelivered event (or an app's own retry of `send()` with the same
+ * `idempotencyKey`) is recognised by the unique `(endpoint_id, message_id)` index.
  *
  * @example
  * messageIdFor('0193b2a4-c0de-7000-8000-00000000000a') // 'msg_0193b2a4c0de7000800000000000000a'
+ * messageIdFor('invoice-paid:7') // 'msg_' + 32 hex digits of its SHA-256
  */
-export function messageIdFor(eventId: string): string {
-  const hex = eventId.toLowerCase().replaceAll('-', '')
-  if (/^[0-9a-f]{32}$/.test(hex)) return `msg_${hex}`
-  return `msg_${createHash('sha256').update(eventId).digest('hex').slice(0, 32)}`
+export function messageIdFor(key: string): string {
+  if (UUID.test(key)) return `msg_${key.toLowerCase().replaceAll('-', '')}`
+  return `msg_${createHash('sha256').update(key).digest('hex').slice(0, 32)}`
 }
 
 /** A source name for incoming webhooks (`billing`, `github`): lowercase, digits, `_` and `-`. */

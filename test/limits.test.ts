@@ -297,7 +297,7 @@ describe.each(ENGINES)(
   'deferred backlog on $engine',
   { timeout: 180_000 },
   ({ engine, runtimeRole }) => {
-    it('costs no job per waiting delivery, and drains oldest first one hand-off at a time', async () => {
+    it('queues only the free capacity at creation, and drains oldest first one hand-off at a time', async () => {
       const fx = await webhooksApp({ engine, tenancy: true, runtimeRole })
       await endpoint(fx, {}, TENANT_A)
       const { service, queue } = queuedService(fx, 2)
@@ -305,22 +305,57 @@ describe.each(ENGINES)(
       fx.http.fake({ '*': { status: 200 } })
       for (let i = 0; i < backlog; i++)
         await fx.inApp(() => service.send('invoice.paid', { id: i }), TENANT_A)
-      expect(queue).toHaveLength(backlog) // one job per new delivery, as always
-      // A's receivers hold both slots (two attempts in flight elsewhere).
+      // A burst never puts more than a cap's worth of jobs on the queue: the rest wait deferred.
+      expect(queue).toEqual(['1', '2'])
+      let rows = await fx.rows('webhook_deliveries', TENANT_A)
+      expect(rows.filter((r) => r['deferred_at'] !== null)).toHaveLength(backlog - 2)
+      // While the two queued jobs are still waiting, another send queues nothing more.
+      const more = await fx.inApp(() => service.send('invoice.paid', { id: 99 }), TENANT_A)
+      expect(more).toMatchObject({ deliveries: 1, deferred: 1 })
+      expect(queue).toEqual(['1', '2'])
+      // The workers run the queue: each finished attempt hands its slot to the oldest deferred
+      // delivery (one job), so the queue never holds more than the cap.
+      let jobs = 0
+      let longest = 0
+      while (queue.length > 0) {
+        longest = Math.max(longest, queue.length)
+        const id = queue.shift() ?? ''
+        jobs += 1
+        await fx.inApp(() => service.deliver(id), TENANT_A)
+      }
+      expect(longest).toBeLessThanOrEqual(2)
+      expect(jobs).toBe(backlog + 1) // one job per delivery, none per waiting
+      rows = await fx.rows('webhook_deliveries', TENANT_A)
+      expect(rows.filter((r) => r['status'] === 'succeeded')).toHaveLength(backlog + 1)
+      expect(rows.every((r) => r['deferred_at'] === null)).toBe(true)
+      const sentIds = fx.http
+        .recorded()
+        .map((request) => Number(JSON.parse(String(request.body))['data']['id']))
+      expect(sentIds).toEqual([...sentIds].sort((a, b) => a - b))
+    })
+
+    it('defers queued jobs that meet a full cap, and the sweep queues at most a cap per run', async () => {
+      const fx = await webhooksApp({ engine, tenancy: true, runtimeRole })
+      await endpoint(fx, {}, TENANT_A)
+      const { service, queue } = queuedService(fx, 2)
+      fx.http.fake({ '*': { status: 200 } })
+      for (let i = 0; i < 6; i++)
+        await fx.inApp(() => service.send('invoice.paid', { id: i }), TENANT_A)
+      expect(queue).toEqual(['1', '2'])
+      // Two attempts in flight elsewhere hold both slots (a receiver that holds the connection):
+      // the queued jobs meet a full cap and are deferred too, and queue nothing more.
       await exec(
         fx,
-        sql`UPDATE webhook_deliveries SET status = ${'sending'}, claimed_until = ${fx.clock.now() + HOUR} WHERE id IN (1, 2)`,
+        sql`UPDATE webhook_deliveries SET status = ${'sending'}, claimed_until = ${fx.clock.now() + HOUR}, deferred_at = ${null} WHERE id IN (3, 4)`,
         TENANT_A,
       )
-      // The workers run every queued job: each is over the cap and deferred, and none queues more.
-      const first = queue.splice(0)
-      for (const id of first) await fx.inApp(() => service.deliver(id), TENANT_A)
+      for (const id of queue.splice(0)) await fx.inApp(() => service.deliver(id), TENANT_A)
       expect(queue).toEqual([])
       expect(fx.http.recorded()).toHaveLength(0)
-      // The slots free up (those attempts end); the sweep, the backstop, queues at most the cap.
+      // The slots free up; the sweep, the backstop, queues at most the cap.
       await exec(
         fx,
-        sql`UPDATE webhook_deliveries SET status = ${'succeeded'}, claimed_until = ${null} WHERE id IN (1, 2)`,
+        sql`UPDATE webhook_deliveries SET status = ${'succeeded'}, claimed_until = ${null} WHERE id IN (3, 4)`,
         TENANT_A,
       )
       fx.clock.advance(2 * 60_000 + 1)
@@ -329,22 +364,12 @@ describe.each(ENGINES)(
         succeeded: 0,
         queued: 2,
       })
-      // From here each finished attempt hands its slot on: the backlog drains through the queue
-      // without the sweep, one job per attempt, oldest first.
-      let jobs = 0
       while (queue.length > 0) {
         const id = queue.shift() ?? ''
-        jobs += 1
         await fx.inApp(() => service.deliver(id), TENANT_A)
       }
-      expect(jobs).toBeLessThanOrEqual(backlog) // 28 waiting: 2 from the sweep + one per hand-off
       const rows = await fx.rows('webhook_deliveries', TENANT_A)
-      expect(rows.filter((r) => r['status'] === 'succeeded')).toHaveLength(backlog)
-      expect(rows.every((r) => r['deferred_at'] === null)).toBe(true)
-      const sentIds = fx.http
-        .recorded()
-        .map((request) => Number(JSON.parse(String(request.body))['data']['id']))
-      expect(sentIds).toEqual([...sentIds].sort((a, b) => a - b))
+      expect(rows.filter((r) => r['status'] === 'succeeded')).toHaveLength(6)
     })
   },
 )

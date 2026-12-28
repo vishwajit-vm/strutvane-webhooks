@@ -92,7 +92,11 @@ export class DatabaseReceiptStore implements ReceiptStore {
   async remember(source: string, id: string, expiresAt: number, now: number): Promise<boolean> {
     const model = rowModel(RECEIPTS_TABLE)
     try {
-      await model.forceCreate({ source, message_id: id, expires_at: expiresAt })
+      // Its own (nested) transaction: a SAVEPOINT when the app runs the route inside one, so the
+      // unique violation of a replay doesn't abort the app's transaction on PostgreSQL.
+      await model.transaction(() =>
+        model.forceCreate({ source, message_id: id, expires_at: expiresAt }),
+      )
       return true
     } catch (error) {
       if (!isUniqueViolation(error)) throw error

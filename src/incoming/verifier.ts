@@ -126,9 +126,11 @@ export function createWebhookVerifier(options: VerifierOptions): WebhookVerifier
       if (Math.abs(current / 1000 - timestamp) > tolerance) throw unsigned()
       const raw = await readCapped(request, maxBytes)
       if (!verifySignature(secrets, signature, id, timestamp, raw)) throw unsigned()
+      // Kept a second longer than twice the tolerance: by then the timestamp check refuses the
+      // message anyway, with no boundary instant where both checks would let it through.
       if (
         receipts !== undefined &&
-        !(await receipts.remember(source, id, current + 2 * tolerance * 1000, current))
+        !(await receipts.remember(source, id, current + 2 * tolerance * 1000 + 1000, current))
       )
         throw new WebhooksError('webhooks_replayed')
       let payload: unknown

@@ -15,7 +15,6 @@ import {
   DatabaseConnectionToken,
   defineConfig,
   HttpClient,
-  HttpClientToken,
   type Policy,
   PolicyRegistryToken,
   ServiceProvider,
@@ -46,7 +45,7 @@ import { afterEach } from 'vitest'
 import { MIGRATION_FILE_NAME, migrationSource } from '../../src/install/stubs.ts'
 import { WebhooksServiceProvider } from '../../src/provider.ts'
 import type { WebhookService } from '../../src/service.ts'
-import { WebhookServiceToken } from '../../src/tokens.ts'
+import { WebhookHttpClientToken, WebhookServiceToken } from '../../src/tokens.ts'
 
 /** A random app key per run (never a fixed one in the repo). */
 export const APP_KEY: string = `base64:${randomBytes(32).toString('base64')}`
@@ -147,7 +146,10 @@ const rolesOf = (user: AuthUser | null): readonly string[] =>
 /** The suites' policy: `webhook-admin` may do everything; `webhook-viewer` may only look. */
 export const endpointPolicy: {
   viewAny(user: AuthUser | null): boolean
-  create(user: AuthUser | null, draft: { readonly url: string }): boolean
+  create(
+    user: AuthUser | null,
+    draft: { readonly url: string; readonly events: readonly string[] },
+  ): boolean
   update(user: AuthUser | null): boolean
   delete(user: AuthUser | null): boolean
 } = {
@@ -156,7 +158,11 @@ export const endpointPolicy: {
     if (rolesOf(user).includes('boom')) throw new Error('policy bug')
     return rolesOf(user).includes('webhook-admin') || rolesOf(user).includes('webhook-viewer')
   },
-  create: (user, draft) => rolesOf(user).includes('webhook-admin') && !draft.url.includes('denied'),
+  // Draft rules an app might write: no "denied" hosts, and only owners subscribe to audit.logged.
+  create: (user, draft) =>
+    rolesOf(user).includes('webhook-admin') &&
+    !draft.url.includes('denied') &&
+    (!draft.events.includes('audit.logged') || rolesOf(user).includes('webhook-owner')),
   update: (user) => rolesOf(user).includes('webhook-admin'),
   delete: (user) => rolesOf(user).includes('webhook-admin'),
 }
@@ -220,7 +226,7 @@ export interface WebhooksAppOptions {
   readonly runtimeRole?: boolean
   /** Runs after the app is created and before it boots (bind fakes here). */
   readonly before?: (app: Application) => void
-  /** Leave the HTTP client real (the SSRF suite binds its own). */
+  /** Bind no faked delivery client (the SSRF suite binds its own real one). */
   readonly realHttp?: boolean
   readonly migrationTenancy?: boolean
   /** No migration at all (the "not migrated" scenario). */
@@ -353,7 +359,7 @@ export async function webhooksApp(options: WebhooksAppOptions = {}): Promise<Web
   if (options.realHttp !== true) {
     const http = new HttpClient()
     http.fake({ '*': { status: 204 } }).preventStrayRequests()
-    app.container.value(HttpClientToken, http)
+    app.container.value(WebhookHttpClientToken, http)
   }
   options.before?.(app)
   await app.boot()
@@ -381,7 +387,7 @@ export async function webhooksApp(options: WebhooksAppOptions = {}): Promise<Web
     clock,
     connection,
     get http() {
-      return app.make(HttpClientToken)
+      return app.make(WebhookHttpClientToken)
     },
     service: () => app.make(WebhookServiceToken),
     call,

@@ -7,10 +7,11 @@
  * - **HTTP:** the admin API, added with `app.addRoutes` under `path` in the `api` middleware group
  *   (CSRF for unsafe session requests, `throttle:api`). Incoming webhooks are routes the app adds
  *   itself, with `verifiedWebhook()`.
- * - **Container tokens:** consumes `EncrypterToken`, `HttpClientToken`, `QueueManagerToken`,
+ * - **Container tokens:** consumes `EncrypterToken`, `QueueManagerToken`,
  *   `EventBusToken`, `PolicyRegistryToken`, `ScreenRegistryToken`, `LoggerToken`, `ClockToken`;
- *   provides `WebhookServiceToken` and `ReceiptStoreToken` (the database store, unless the app
- *   bound its own in `register()`).
+ *   provides `WebhookServiceToken`, `ReceiptStoreToken` (the database store, unless the app
+ *   bound its own in `register()`) and reads `WebhookHttpClientToken` when bound (else its own
+ *   client: never the app's `HttpClientToken`, whose allow list is not the teams').
  * - **Domain events:** listens to every catalogue event with `listen` (default), emits
  *   `webhooks.endpoint.disabled`.
  * - **Commands and schedule:** `webhooks:retry` (every minute), `webhooks:prune` (daily). With
@@ -31,7 +32,6 @@ import {
   type Application,
   EncrypterToken,
   HttpClient,
-  HttpClientToken,
   PolicyRegistryToken,
   ServiceProvider,
 } from '@strutvane/framework'
@@ -55,9 +55,9 @@ import { SecretBox } from './secrets.ts'
 import { type DeliveryJobs, type WebhookBus, WebhookService } from './service.ts'
 import { CONFIG_KEY, resolveSettings, type WebhooksSettings } from './settings.ts'
 import { WebhookStore } from './store.ts'
-import { ReceiptStoreToken, WebhookServiceToken } from './tokens.ts'
+import { ReceiptStoreToken, WebhookHttpClientToken, WebhookServiceToken } from './tokens.ts'
 
-export { ReceiptStoreToken, WebhookServiceToken } from './tokens.ts'
+export { ReceiptStoreToken, WebhookHttpClientToken, WebhookServiceToken } from './tokens.ts'
 
 /**
  * The service provider (see the module docs).
@@ -197,7 +197,10 @@ export class WebhooksServiceProvider extends ServiceProvider {
       settings,
       store: new WebhookStore({ tenant: () => currentTenant() }),
       box: new SecretBox(() => app.make(EncrypterToken)),
-      http: () => (container.has(HttpClientToken) ? app.make(HttpClientToken) : fallbackClient()),
+      // Never the app's HttpClientToken (its allow list is the app's, not the teams'): see
+      // WebhookHttpClientToken.
+      http: () =>
+        container.has(WebhookHttpClientToken) ? app.make(WebhookHttpClientToken) : ownClient(),
       bus: () =>
         container.has(EventBusToken)
           ? (app.make(EventBusToken) as unknown as WebhookBus)
@@ -230,12 +233,15 @@ export class WebhooksServiceProvider extends ServiceProvider {
 
 export default WebhooksServiceProvider
 
-let fallback: HttpClient | undefined
+let own: HttpClient | undefined
 
-/** A client with the framework's defaults, when the app bound none (a bare container in tests). */
-function fallbackClient(): HttpClient {
-  fallback ??= new HttpClient()
-  return fallback
+/**
+ * The package's own client: the framework's defaults (SSRF guard on, no allow list); each
+ * request adds `endpoints.allow` (src/sender.ts).
+ */
+function ownClient(): HttpClient {
+  own ??= new HttpClient()
+  return own
 }
 
 /** Does `config/tenancy.ts` say `enabled: true`? */

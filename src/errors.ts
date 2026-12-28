@@ -28,6 +28,7 @@ export type WebhooksErrorCode =
   | 'webhooks_not_found'
   | 'webhooks_conflict'
   | 'webhooks_limit_reached'
+  | 'webhooks_rate_limited'
   | 'webhooks_unknown_event'
   | 'webhooks_payload_too_large'
   | 'webhooks_signature_invalid'
@@ -98,6 +99,11 @@ export const PROBLEMS: Readonly<Record<WebhooksErrorCode, WebhooksProblem>> = Ob
     status: 409,
     title: 'Too many endpoints',
     hint: 'Delete an endpoint you no longer use, or raise endpoints.maxPerTenant in config/webhooks.ts.',
+  },
+  webhooks_rate_limited: {
+    status: 429,
+    title: 'Too soon',
+    hint: 'This endpoint was pinged less than a minute ago: wait a minute and ping it again.',
   },
   webhooks_unknown_event: {
     status: 500,

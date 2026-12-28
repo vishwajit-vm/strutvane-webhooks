@@ -58,7 +58,8 @@ export default defineConfig(() => ({
     disableAfterFailures: 30,
     /**
      * Internal ranges or hosts endpoints may reach despite the SSRF guard (CIDR ranges, host
-     * names, *.domain). Empty: only public addresses. Never list a range customers control.
+     * names, *.domain). Empty: only public addresses. Every team's endpoints can reach what is
+     * listed here, so list only receivers meant for all of them, never internal services.
      */
     allow: [],
   },
@@ -94,14 +95,20 @@ interface EndpointDraft {
 }
 
 export default class WebhookEndpointPolicy {
-  /** See the events, the endpoints and the delivery log. */
+  /**
+   * See the events, the endpoints (with their full URLs, query included) and the delivery log
+   * (with every payload sent). A broad grant: keep it to people who may see that data.
+   */
   viewAny(user: AuthUser | null): boolean {
     // For example: return user !== null && user.roles.includes('admin')
     void user
     return false
   }
 
-  /** Register an endpoint (the draft has its URL and events). */
+  /**
+   * Register an endpoint (the draft has its URL and events). Also asked when an update changes
+   * the URL or the events, with the endpoint as it would become, so rules written here hold.
+   */
   create(user: AuthUser | null, draft: EndpointDraft): boolean {
     void user
     void draft

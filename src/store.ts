@@ -41,6 +41,12 @@ export const DELIVERY_STATUSES: readonly DeliveryStatus[] = Object.freeze([
   'cancelled',
 ])
 
+/**
+ * The most enabled endpoints read when fanning an event out (a safety bound well above any sane
+ * `maxPerTenant`, which allows at most 1,000).
+ */
+export const SUBSCRIBED_SCAN_LIMIT = 1000
+
 /** An attempt's outcome. */
 export type AttemptOutcome = 'succeeded' | 'failed'
 
@@ -243,15 +249,17 @@ export class WebhookStore {
   }
 
   /**
-   * The tenant's enabled endpoints subscribed to `event` (every enabled endpoint for the ping).
-   * Read whole and filtered here: a tenant has at most `maxPerTenant` endpoints.
+   * The tenant's enabled endpoints subscribed to `event`. Read whole (bounded by
+   * {@link SUBSCRIBED_SCAN_LIMIT}) and filtered here, so the event filter runs before any limit:
+   * an endpoint is never skipped because the team has more endpoints than the current cap (a
+   * lowered `maxPerTenant`, or a creation race).
    */
-  async subscribed(event: string, limit: number): Promise<StoredEndpoint[]> {
+  async subscribed(event: string): Promise<StoredEndpoint[]> {
     const rows = await this.#endpoints
       .query()
       .whereNull('disabled_reason')
       .orderBy('id', 'asc')
-      .limit(limit)
+      .limit(SUBSCRIBED_SCAN_LIMIT)
       .get()
     return rows.map(toEndpoint).filter((endpoint) => endpoint.events.includes(event))
   }
@@ -360,9 +368,26 @@ export class WebhookStore {
 
   // ---- deliveries -------------------------------------------------------------------------
 
+  /** When the endpoint's latest delivery of `event` was queued (epoch ms), or `undefined`. */
+  async lastQueuedAt(endpointId: string, event: string): Promise<number | undefined> {
+    const key = idNumber(endpointId)
+    if (key === undefined) return undefined
+    const row = await this.#deliveries
+      .query()
+      .where('endpoint_id', key)
+      .where('event', event)
+      .orderBy('id', 'desc')
+      .first()
+    return row === undefined ? undefined : numberValue(row['queued_at'])
+  }
+
   /**
    * Insert a pending delivery. `undefined` when this endpoint already has this message (a
    * redelivered event): the unique `(endpoint_id, message_id)` index makes sending idempotent.
+   *
+   * The insert runs in its own (nested) transaction, a SAVEPOINT inside the caller's: on
+   * PostgreSQL a unique violation aborts the whole transaction otherwise, and the next endpoint's
+   * insert in the same `send()` would fail.
    */
   async insertDelivery(values: {
     readonly endpointId: string
@@ -372,20 +397,22 @@ export class WebhookStore {
     readonly now: number
   }): Promise<StoredDelivery | undefined> {
     try {
-      const row = await this.#deliveries.forceCreate({
-        endpoint_id: Number(values.endpointId),
-        event: values.event,
-        message_id: values.messageId,
-        payload: values.payload,
-        status: 'pending',
-        attempts: 0,
-        next_attempt_at: values.now,
-        claimed_until: null,
-        last_status: null,
-        last_error: null,
-        queued_at: values.now,
-        finished_at: null,
-      })
+      const row = await this.transaction(() =>
+        this.#deliveries.forceCreate({
+          endpoint_id: Number(values.endpointId),
+          event: values.event,
+          message_id: values.messageId,
+          payload: values.payload,
+          status: 'pending',
+          attempts: 0,
+          next_attempt_at: values.now,
+          claimed_until: null,
+          last_status: null,
+          last_error: null,
+          queued_at: values.now,
+          finished_at: null,
+        }),
+      )
       return toDelivery(row)
     } catch (error) {
       if (isUniqueViolation(error)) return undefined

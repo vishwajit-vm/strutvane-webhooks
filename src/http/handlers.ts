@@ -133,6 +133,17 @@ export function createHandlers(options: HandlerOptions): WebhookHandlers {
         if (endpoint === undefined) return problem('webhooks_not_found')
         if (!(await may(registry, 'update', user, endpoint))) return problem('webhooks_forbidden')
         const patch = checkUpdate(await objectBody(ctx), service.settings)
+        // A new URL or new events make a new draft: the rules the app wrote in `create` (allowed
+        // hosts, events only some roles may subscribe to) apply to it too, or PATCH would get
+        // around them.
+        if (patch.url !== undefined || patch.events !== undefined) {
+          const draft = {
+            url: patch.url ?? endpoint.url,
+            description: patch.description ?? endpoint.description,
+            events: patch.events ?? endpoint.events,
+          }
+          if (!(await may(registry, 'create', user, draft))) return problem('webhooks_forbidden')
+        }
         return json(200, { data: await service.updateEndpoint(endpoint.id, patch) })
       }),
     deleteEndpoint: (ctx) =>

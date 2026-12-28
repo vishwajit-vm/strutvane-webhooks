@@ -23,7 +23,7 @@
  */
 import type { HttpClient } from '@strutvane/framework'
 import type { DomainEvent, Logger } from '@strutvane/framework/contracts'
-import { currentTenant, runWithTenant } from '@strutvane/framework/database'
+import { currentTenant, runWithTenant, sql } from '@strutvane/framework/database'
 import { configError, errorFields, issue, WebhooksError } from './errors.ts'
 import type { ReceiptStore } from './incoming/receipts.ts'
 import { createWebhookVerifier, type WebhookVerifier } from './incoming/verifier.ts'
@@ -49,6 +49,9 @@ type Mutable<T> = { -readonly [K in keyof T]: T[K] }
 
 /** How long a claim lasts beyond the request timeout before another worker may take over. */
 export const CLAIM_GRACE_MS = 60_000
+
+/** The shortest time between two pings of one endpoint. */
+export const PING_COOLDOWN_MS = 60_000
 
 /** The most attempts listed with a delivery. */
 export const MAX_ATTEMPTS_LISTED = 100
@@ -271,8 +274,8 @@ export class WebhookService {
         message: 'This event is not in the webhook catalogue (config/webhooks.ts events).',
       })
     const definition = settings.events[event] as EventSettings
-    return this.#enqueue(event, dataFor(definition, data), options, (limit) =>
-      this.#o.store.subscribed(event, limit),
+    return this.#enqueue(event, dataFor(definition, data), options, () =>
+      this.#o.store.subscribed(event),
     )
   }
 
@@ -312,7 +315,7 @@ export class WebhookService {
     event: string,
     data: unknown,
     options: { readonly id?: string; readonly occurredAt?: string },
-    targets: (limit: number) => Promise<StoredEndpoint[]>,
+    targets: () => Promise<StoredEndpoint[]>,
   ): Promise<SendResult> {
     this.#ready()
     const now = this.#o.now()
@@ -322,7 +325,7 @@ export class WebhookService {
         : new Date(now).toISOString()
     const messageId = messageIdFor(options.id ?? this.#o.ids())
     const body = buildBody(event, occurredAt, data, this.#o.settings.delivery.maxPayloadBytes)
-    const endpoints = await targets(this.#o.settings.endpoints.maxPerTenant)
+    const endpoints = await targets()
     const created: string[] = []
     await this.#o.store.transaction(async () => {
       for (const endpoint of endpoints) {
@@ -362,6 +365,9 @@ export class WebhookService {
    * await service.deliver('42')
    */
   async deliver(id: string): Promise<AttemptVerdict | undefined> {
+    // Fail closed before claiming: in a tenancy app whose tables lost their tenant column, the
+    // conditional statements would match by id alone.
+    this.#ready()
     const { store, settings, now: clock } = this.#o
     const claimedAt = clock()
     const attempt = await store.claim(id, claimedAt, settings.delivery.timeoutMs + CLAIM_GRACE_MS)
@@ -381,15 +387,19 @@ export class WebhookService {
       return undefined
     }
     const secrets = this.#secretsOf(endpoint, claimedAt)
+    if (secrets === undefined)
+      // An app-configuration problem, not the receiver's: most likely a worker running with a
+      // different APP_KEY. Retried like any failure (so one misconfigured worker doesn't disable
+      // every endpoint it touches); only the normal failure threshold disables the endpoint.
+      this.#o.logger.error('webhooks: an endpoint secret could not be decrypted', {
+        endpoint: endpoint.id,
+        hint: 'Check that every worker has the same APP_KEY, and that a replaced key is still listed in APP_PREVIOUS_KEYS.',
+      })
     const started = clock()
     const result =
       secrets === undefined
         ? {
-            verdict: {
-              kind: 'disable',
-              error: 'secret_unreadable',
-              reason: 'secret_unreadable',
-            } as AttemptVerdict,
+            verdict: { kind: 'retry', error: 'secret_unreadable' } as AttemptVerdict,
             statusCode: undefined,
           }
         : await sendAttempt(
@@ -502,7 +512,9 @@ export class WebhookService {
       verdict.kind === 'disable'
         ? verdict.reason
         : failures >= settings.endpoints.disableAfterFailures
-          ? 'failures'
+          ? verdict.error === 'secret_unreadable'
+            ? 'secret_unreadable'
+            : 'failures'
           : undefined
     if (reason !== undefined) await this.#disable(endpoint.id, reason, now)
   }
@@ -667,8 +679,17 @@ export class WebhookService {
       changes.disabled_reason = null
       changes.consecutive_failures = 0
     }
-    if (!(await store.updateEndpoint(id, changes, now)))
-      throw new WebhooksError('webhooks_not_found')
+    // Only if the secret is still the one read above: of two rotations at once, the second gets
+    // a 409 instead of silently returning a secret that was overwritten (never used to sign).
+    if (
+      !(await store.updateEndpoint(id, changes, now, sql`${sql.id('secret')} = ${existing.secret}`))
+    ) {
+      if ((await store.findEndpoint(id)) === undefined)
+        throw new WebhooksError('webhooks_not_found')
+      throw new WebhooksError('webhooks_conflict', {
+        message: 'The secret was rotated at the same time by another request. Rotate again.',
+      })
+    }
     return { endpoint: await this.#mustFind(id), secret }
   }
 
@@ -700,6 +721,12 @@ export class WebhookService {
         message: 'A disabled endpoint can’t be pinged.',
         hint: 'Enable it first (PATCH with { "enabled": true }).',
       })
+    // At most one ping a minute per endpoint: each ping can hold a delivery worker for the whole
+    // request timeout, so an admin pointing an endpoint at a host that never answers can't keep
+    // the shared workers busy by pinging in a loop.
+    const last = await this.#o.store.lastQueuedAt(endpoint.id, PING_EVENT)
+    if (last !== undefined && this.#o.now() - last < PING_COOLDOWN_MS)
+      throw new WebhooksError('webhooks_rate_limited')
     return this.#enqueue(PING_EVENT, { endpointId: endpoint.id }, {}, async () => [endpoint])
   }
 

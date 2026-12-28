@@ -162,7 +162,7 @@ export {
   type StoredEndpoint,
   WebhookStore,
 } from './store.ts'
-export { ReceiptStoreToken, WebhookServiceToken } from './tokens.ts'
+export { ReceiptStoreToken, WebhookHttpClientToken, WebhookServiceToken } from './tokens.ts'
 export {
   displayUrl,
   isInternalName,

@@ -11,6 +11,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net'
 import { HttpClient, HttpClientToken } from '@strutvane/framework'
 import { describe, expect, it } from 'vitest'
+import { WebhookHttpClientToken } from '../src/tokens.ts'
 import { endpoint, HOUR, onCleanup, type WebhooksApp, webhooksApp } from './helpers/app.ts'
 
 type Handler = (request: IncomingMessage, response: ServerResponse) => void
@@ -47,7 +48,7 @@ async function guardedApp(
     },
     before: (app) => {
       app.container.value(
-        HttpClientToken,
+        WebhookHttpClientToken,
         new HttpClient({ resolver: async (host) => resolve(host) }),
       )
     },
@@ -76,7 +77,10 @@ describe('SSRF guard at send time', () => {
         realHttp: true,
         settings: { events: { 'invoice.paid': {} } },
         before: (app) => {
-          app.container.value(HttpClientToken, new HttpClient({ resolver: async () => [address] }))
+          app.container.value(
+            WebhookHttpClientToken,
+            new HttpClient({ resolver: async () => [address] }),
+          )
         },
       })
       await endpoint(fx, { url: 'https://evil.example.com/in' })
@@ -143,6 +147,30 @@ describe('SSRF guard at send time', () => {
     expect((await fx.rows('webhook_deliveries'))[0]?.['status']).toBe('succeeded')
     expect(seen[0]?.['webhook-signature']).toMatch(/^v1,/)
     expect(seen[0]?.['webhook-id']).toMatch(/^msg_/)
+  })
+})
+
+describe("the app's own HTTP client", () => {
+  it('never lends its allow list to webhook deliveries', async () => {
+    const server = await receiver((_request, response) => {
+      response.writeHead(200).end()
+    })
+    // The app's client may reach 127.0.0.1 for its own integrations; deliveries use the
+    // package's client, so a team's endpoint on that address is still blocked.
+    const fx = await webhooksApp({
+      realHttp: true,
+      settings: {
+        events: { 'invoice.paid': {} },
+        endpoints: { allowHttp: true, allowIpLiterals: true },
+      },
+      before: (app) => {
+        app.container.value(HttpClientToken, new HttpClient({ allow: ['127.0.0.1'] }))
+      },
+    })
+    await endpoint(fx, { url: `http://127.0.0.1:${server.port}/in` })
+    await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }))
+    expect(server.hits).toEqual([])
+    expect((await fx.rows('webhook_attempts'))[0]?.['error']).toBe('ssrf_blocked')
   })
 })
 

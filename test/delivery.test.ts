@@ -307,27 +307,44 @@ describe('disabling', () => {
     expect((await deliveries(fx))[0]).toMatchObject({ status: 'cancelled' })
   })
 
-  it('fails closed without sending when the secret can’t be decrypted, until it is rotated', async () => {
-    const fx = await webhooksApp()
+  it('fails closed without sending when the secret can’t be decrypted, retrying instead of disabling at once', async () => {
+    const fx = await webhooksApp({
+      settings: { events: { 'invoice.paid': {} }, endpoints: { disableAfterFailures: 2 } },
+    })
     const { id } = await endpoint(fx)
-    await fx.inApp(() =>
-      runWithoutTenant('test', () =>
-        fx.connection.run(
-          unsafeRaw(
-            'test',
-            sql`UPDATE webhook_endpoints SET secret = ${'tampered'} WHERE id = ${Number(id)}`,
+    const tamper = () =>
+      fx.inApp(() =>
+        runWithoutTenant('test', () =>
+          fx.connection.run(
+            unsafeRaw(
+              'test',
+              sql`UPDATE webhook_endpoints SET secret = ${'tampered'} WHERE id = ${Number(id)}`,
+            ),
           ),
         ),
-      ),
-    )
+      )
+    await tamper()
     await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }))
     expect(fx.http.recorded()).toHaveLength(0)
-    expect((await fx.rows('webhook_endpoints'))[0]).toMatchObject({
-      disabled_reason: 'secret_unreadable',
+    // One misconfigured worker (a different APP_KEY) must not disable the endpoint or cancel its
+    // queue: the delivery waits for a retry, and the problem is logged for the operator.
+    expect((await fx.rows('webhook_endpoints'))[0]).toMatchObject({ disabled_reason: null })
+    expect((await deliveries(fx))[0]).toMatchObject({
+      status: 'pending',
+      last_error: 'secret_unreadable',
     })
     expect((await fx.rows('webhook_attempts'))[0]).toMatchObject({
       error: 'secret_unreadable',
       outcome: 'failed',
+    })
+    expect(fx.logger.messages('error')).toContain(
+      'webhooks: an endpoint secret could not be decrypted',
+    )
+    // Still unreadable at the failure threshold: disabled with that reason.
+    fx.clock.advance(HOUR)
+    await sweep(fx)
+    expect((await fx.rows('webhook_endpoints'))[0]).toMatchObject({
+      disabled_reason: 'secret_unreadable',
     })
     const rotated = await fx.inApp(() => fx.service().rotateSecret(id))
     // The unreadable secret is not kept as the "previous" one, and the endpoint is enabled again.

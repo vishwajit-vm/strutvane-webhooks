@@ -3,7 +3,10 @@
  * every rule is unit-tested without a network.
  *
  * Rules follow the Standard Webhooks specification 1.0.0 (read 2026-12-28): any `2xx` succeeds;
- * `3xx` fails (redirects are never followed; the receiver should change the URL); `410 Gone`
+ * `3xx` fails and is retried (redirects are never followed; the receiver should change the URL):
+ * a `301`/`302`/`303`/`307`/`308` with a `Location` header makes the framework's client stop
+ * with `too_many_redirects` before reporting the response (so no status code is kept), any
+ * other `3xx` comes back as a response and fails as `http_status` with its code; `410 Gone`
  * disables the endpoint; `429`, `502`, `503` and `504` ask the sender to slow down, so their
  * `Retry-After` is honoured; everything else (other statuses, timeouts, connection errors) is
  * retried with exponential backoff and jitter.

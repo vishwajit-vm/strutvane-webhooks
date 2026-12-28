@@ -144,8 +144,38 @@ describe('SSRF guard at send time', () => {
     await endpoint(fx, { url: `http://hooks.receiver.example:${server.port}/in` })
     await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }))
     expect(server.hits).toEqual(['/in'])
-    expect((await fx.rows('webhook_attempts'))[0]?.['error']).toBe('too_many_redirects')
-    expect((await fx.rows('webhook_deliveries'))[0]?.['status']).toBe('pending')
+    // RFC-0035 §6.2: with a Location header the client stops before reporting the response, so
+    // no status code is kept; the failure is retried.
+    expect((await fx.rows('webhook_attempts'))[0]).toMatchObject({
+      error: 'too_many_redirects',
+      status_code: null,
+      outcome: 'failed',
+    })
+    expect((await fx.rows('webhook_deliveries'))[0]).toMatchObject({
+      status: 'pending',
+      last_error: 'too_many_redirects',
+      last_status: null,
+    })
+  })
+
+  it('treats a 3xx without Location (or one the client does not follow) as http_status, retried', async () => {
+    const server = await receiver((request, response) => {
+      request.resume()
+      if (request.url === '/bare') response.writeHead(307).end()
+      else response.writeHead(300, { location: '/elsewhere' }).end()
+    })
+    const fx = await guardedApp(() => ['127.0.0.1'], {}, server.port)
+    await endpoint(fx, { url: `http://hooks.receiver.example:${server.port}/bare` })
+    await endpoint(fx, { url: `http://hooks.receiver.example:${server.port}/choices` })
+    await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }))
+    expect([...server.hits].sort()).toEqual(['/bare', '/choices'])
+    const attempts = await fx.rows('webhook_attempts')
+    expect(attempts.map((row) => [row['status_code'], row['error']]).sort()).toEqual([
+      [300, 'http_status'],
+      [307, 'http_status'],
+    ])
+    const deliveries = await fx.rows('webhook_deliveries')
+    expect(deliveries.map((row) => row['status'])).toEqual(['pending', 'pending'])
   })
 
   it('delivers to the allowed receiver with the signed headers', async () => {

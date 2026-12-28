@@ -26,7 +26,7 @@ import type { AuthUser, HttpContext, PolicyRegistry } from '@strutvane/framework
 import type { Actor, ListResult, Logger, ValidationIssue } from '@strutvane/framework/contracts'
 import { currentTenant } from '@strutvane/framework/database'
 import { errorFields, invalid, issue, isTenantRequired, isWebhooksError } from '../errors.ts'
-import { checkCreate, checkUpdate } from '../input.ts'
+import { checkCreate, checkRotate, checkUpdate } from '../input.ts'
 import { may } from '../policy.ts'
 import type { WebhookService } from '../service.ts'
 import { isPlainObject } from '../settings.ts'
@@ -141,7 +141,7 @@ export function createHandlers(options: HandlerOptions): WebhookHandlers {
         const draft = checkCreate(await objectBody(ctx), service.settings)
         if (!(await may(registry, 'create', user, draft))) return problem('webhooks_forbidden')
         await checkPermitted(service, user, draft.events, draft.events)
-        const created = await service.createEndpoint(draft)
+        const created = await service.createEndpoint(draft, actorOf(user))
         return json(201, { data: created.endpoint, secret: created.secret })
       }),
     showEndpoint: (ctx) =>
@@ -174,7 +174,7 @@ export function createHandlers(options: HandlerOptions): WebhookHandlers {
           const added = patch.events.filter((name) => !endpoint.events.includes(name))
           await checkPermitted(service, user, added, patch.events)
         }
-        return json(200, { data: await service.updateEndpoint(endpoint.id, patch) })
+        return json(200, { data: await service.updateEndpoint(endpoint.id, patch, actorOf(user)) })
       }),
     deleteEndpoint: (ctx) =>
       serve(ctx, async (user, registry, service) => {
@@ -182,7 +182,7 @@ export function createHandlers(options: HandlerOptions): WebhookHandlers {
         const endpoint = await endpointOf(ctx, service)
         if (endpoint === undefined) return problem('webhooks_not_found')
         if (!(await may(registry, 'delete', user, endpoint))) return problem('webhooks_forbidden')
-        await service.deleteEndpoint(endpoint.id)
+        await service.deleteEndpoint(endpoint.id, actorOf(user))
         return json(204, null)
       }),
     rotateSecret: (ctx) =>
@@ -191,7 +191,10 @@ export function createHandlers(options: HandlerOptions): WebhookHandlers {
         const endpoint = await endpointOf(ctx, service)
         if (endpoint === undefined) return problem('webhooks_not_found')
         if (!(await may(registry, 'update', user, endpoint))) return problem('webhooks_forbidden')
-        const rotated = await service.rotateSecret(endpoint.id)
+        // The body is optional: none at all rotates with the overlap; otherwise it must be JSON
+        // with exactly the allowed members ({ "keepPrevious": false } revokes the old secret).
+        const options = checkRotate(ctx.request.body === null ? {} : await objectBody(ctx))
+        const rotated = await service.rotateSecret(endpoint.id, options, actorOf(user))
         return json(200, { data: rotated.endpoint, secret: rotated.secret })
       }),
     ping: (ctx) =>

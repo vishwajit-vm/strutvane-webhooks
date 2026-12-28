@@ -113,7 +113,16 @@ export interface WebhooksSettings {
   }
   readonly endpoints: {
     readonly maxPerTenant: number
+    /**
+     * Failed attempts in a row before an endpoint is disabled, together with
+     * {@link WebhooksSettings.endpoints.disableAfterHours} (RFC-0035 §6.4).
+     */
     readonly disableAfterFailures: number
+    /**
+     * Hours since the endpoint's last success (or its registration) that must have passed too,
+     * so a minute of downtime at a busy endpoint never disables it (default 24, 1 to 720).
+     */
+    readonly disableAfterHours: number
     /** `http:` endpoints allowed (development; a boot warning outside `local`). */
     readonly allowHttp: boolean
     readonly allowIpLiterals: boolean
@@ -159,6 +168,7 @@ const DELIVERY_KEYS = [
 const ENDPOINT_KEYS = [
   'maxPerTenant',
   'disableAfterFailures',
+  'disableAfterHours',
   'allowHttp',
   'allowIpLiterals',
   'allow',
@@ -252,6 +262,13 @@ export function resolveSettings(input: unknown, context: SettingsContext = {}): 
         1,
         1000,
         30,
+      ),
+      disableAfterHours: int(
+        endpoints['disableAfterHours'],
+        'endpoints.disableAfterHours',
+        1,
+        720,
+        24,
       ),
       allowHttp,
       allowIpLiterals: bool(endpoints['allowIpLiterals'], 'endpoints.allowIpLiterals', false),

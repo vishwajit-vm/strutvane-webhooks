@@ -274,11 +274,13 @@ describe('disabling', () => {
     expect(view).toMatchObject({ enabled: true, disabledReason: null, consecutiveFailures: 0 })
   })
 
-  it('disables after disableAfterFailures failed attempts in a row', async () => {
+  it('disables after disableAfterFailures failed attempts in a row, once disableAfterHours have passed', async () => {
     const fx = await webhooksApp({
       settings: { events: { 'invoice.paid': {} }, endpoints: { disableAfterFailures: 3 } },
     })
     await endpoint(fx)
+    // Registered 24 hours ago, never a success: the time side of the rule holds already.
+    fx.clock.advance(24 * HOUR)
     fx.http.fake({ '*': { status: 500 } })
     for (let i = 0; i < 3; i++) await fx.inApp(() => fx.service().send('invoice.paid', { id: i }))
     expect((await fx.rows('webhook_endpoints'))[0]).toMatchObject({
@@ -317,7 +319,10 @@ describe('disabling', () => {
 
   it('fails closed without sending when the secret can’t be decrypted, retrying instead of disabling at once', async () => {
     const fx = await webhooksApp({
-      settings: { events: { 'invoice.paid': {} }, endpoints: { disableAfterFailures: 2 } },
+      settings: {
+        events: { 'invoice.paid': {} },
+        endpoints: { disableAfterFailures: 2, disableAfterHours: 1 },
+      },
     })
     const { id } = await endpoint(fx)
     const tamper = () =>
@@ -370,10 +375,16 @@ describe('secrets', () => {
     expect(String(row?.['secret'])).not.toContain(secret.slice(6))
     expect(JSON.stringify(row)).not.toContain(secret)
     const encrypter = fx.app.make(EncrypterToken)
+    // Sealed for this endpoint: the purpose carries its uuid.
     expect(
-      encrypter.decryptString(String(row?.['secret']), { purpose: 'webhooks.endpoint-secret' }),
+      encrypter.decryptString(String(row?.['secret']), {
+        purpose: `webhooks.endpoint-secret:${String(row?.['uuid'])}`,
+      }),
     ).toBe(secret)
-    // Another purpose can't read it.
+    // Another purpose (the bare one, or no purpose) can't read it.
+    expect(() =>
+      encrypter.decryptString(String(row?.['secret']), { purpose: 'webhooks.endpoint-secret' }),
+    ).toThrow()
     expect(() => encrypter.decryptString(String(row?.['secret']))).toThrow()
   })
 

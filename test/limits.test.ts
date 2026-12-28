@@ -228,7 +228,7 @@ describe.each(ENGINES)(
   'tenant visits on $engine',
   { timeout: 120_000 },
   ({ engine, runtimeRole }) => {
-    it('retry and prune visit every tenant with endpoints, skipping malformed list entries', async () => {
+    it('retry visits only tenants with deliveries due; prune visits every listed tenant and stops at a malformed entry', async () => {
       const fx = await webhooksApp({
         engine,
         tenancy: true,
@@ -239,6 +239,8 @@ describe.each(ENGINES)(
       await endpoint(fx, {}, TENANT_A)
       await endpoint(fx, {}, TENANT_B)
       expect(await fx.inApp(() => fx.service().knownTenants())).toEqual([TENANT_A, TENANT_B])
+      // Nothing sent yet: nothing due, so retry visits nobody.
+      expect(await fx.inApp(() => fx.service().dueTenants())).toEqual([])
       await exec(
         fx,
         sql`INSERT INTO webhook_tenants (tenant_key, registered_at) VALUES (${'not-a-uuid'}, ${0})`,
@@ -247,16 +249,28 @@ describe.each(ENGINES)(
       await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }), TENANT_A)
       await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }), TENANT_B)
       fx.clock.advance(HOUR)
+      expect(await fx.inApp(() => fx.service().dueTenants())).toEqual([TENANT_A, TENANT_B])
       fx.http.fake({ '*': { status: 200 } })
       expect((await command(fx, 'webhooks:retry').run({ flags: {}, out })).data).toEqual({
         attempted: 3,
         succeeded: 3,
       })
+      // Everything delivered: the sweep cleared both marks.
+      expect(await fx.inApp(() => fx.service().dueTenants())).toEqual([])
       fx.clock.advance(48 * HOUR)
-      expect((await command(fx, 'webhooks:prune').run({ flags: {}, out })).data).toEqual({
-        deliveries: 3,
-        receipts: 0,
-      })
+      const warnings: string[] = []
+      const watched = { ...out, warn: (text: string) => warnings.push(text) }
+      await expect(
+        command(fx, 'webhooks:prune').run({ flags: {}, out: watched }),
+      ).rejects.toMatchObject({ code: 'webhooks_runs_failed' })
+      // Both real tenants finished before the malformed entry stopped the run.
+      expect(warnings.join(' ')).toContain(`--resume-after=${TENANT_B}`)
+      expect(await fx.rows('webhook_deliveries')).toHaveLength(0)
+      await exec(fx, sql`DELETE FROM webhook_tenants WHERE tenant_key = ${'not-a-uuid'}`)
+      expect(
+        (await command(fx, 'webhooks:prune').run({ flags: { 'resume-after': TENANT_B }, out }))
+          .data,
+      ).toEqual({ deliveries: 0, receipts: 0 })
     })
   },
 )
@@ -427,6 +441,8 @@ describe('command runs across tenants', () => {
         fx,
         sql`INSERT INTO webhook_tenants (tenant_key, registered_at) VALUES (${tenant}, ${0})`,
       )
+    // Every tenant has work due (retry visits only those).
+    await exec(fx, sql`UPDATE webhook_tenants SET next_due_at = ${0}`)
     // The deliveries table is gone (a broken database): every tenant's run fails.
     await exec(fx, sql`ALTER TABLE webhook_deliveries RENAME TO webhook_deliveries_gone`)
     await expect(command(fx, 'webhooks:retry').run({ flags: {}, out })).rejects.toMatchObject({

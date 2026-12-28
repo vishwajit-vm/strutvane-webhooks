@@ -104,7 +104,7 @@ describe('WebhooksServiceProvider', () => {
   it('registers the commands and schedules retry every minute and prune daily', async () => {
     const fx = await webhooksApp()
     const names = fx.app.commands.map((c) => c.name).filter((name) => name.startsWith('webhooks:'))
-    expect(names.sort()).toEqual(['webhooks:prune', 'webhooks:retry'])
+    expect(names.sort()).toEqual(['webhooks:prune', 'webhooks:reseal', 'webhooks:retry'])
     expect(scheduled(fx)).toEqual([
       { name: 'webhooks:retry', when: 'minute' },
       { name: 'webhooks:prune', when: 'daily' },

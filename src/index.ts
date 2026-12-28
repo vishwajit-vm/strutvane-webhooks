@@ -14,6 +14,7 @@ export {
   issue,
   isTenantRequired,
   isUniqueViolation,
+  isUniqueViolationOn,
   isWebhooksError,
   MAX_ISSUES,
   PROBLEMS,
@@ -50,19 +51,25 @@ export {
 } from './incoming/verifier.ts'
 export {
   checkCreate,
+  checkRotate,
   checkUpdate,
   type EndpointDraft,
   type EndpointPatch,
   MAX_DESCRIPTION,
   MAX_SUBSCRIPTIONS,
+  type RotateRequest,
   unknownMembers,
 } from './input.ts'
 export { WEBHOOKS_MESSAGES, WEBHOOKS_MESSAGES_EN } from './messages.ts'
 export {
+  ATTEMPT_NUMBER_INDEX,
   ATTEMPTS_TABLE,
   DELIVER_JOB,
   DELIVERIES_TABLE,
+  DELIVERY_MESSAGE_INDEX,
   ENDPOINT_DISABLED_EVENT,
+  ENDPOINT_SLOT_INDEX,
+  ENDPOINT_UUID_INDEX,
   ENDPOINTS_TABLE,
   EVENT_NAME,
   isEventName,
@@ -71,8 +78,12 @@ export {
   MESSAGE_ID,
   messageIdFor,
   PING_EVENT,
+  RECEIPT_INDEX,
   RECEIPTS_TABLE,
   SOURCE_NAME,
+  TENANT_KEY_INDEX,
+  TENANTS_TABLE,
+  type UniqueIndex,
 } from './names.ts'
 export { buildBody, dataFor, isModelPayload, MAX_DEPTH } from './payload.ts'
 export { may, POLICY_TARGET, type WebhookAbility } from './policy.ts'
@@ -95,7 +106,7 @@ export {
   WEBHOOKS_PACKAGE,
   webhookScreens,
 } from './screens.ts'
-export { SECRET_PURPOSE, SecretBox } from './secrets.ts'
+export { SECRET_PURPOSE, SecretBox, secretPurpose } from './secrets.ts'
 export {
   type AttemptLimits,
   type AttemptRequest,
@@ -106,6 +117,7 @@ export {
 } from './sender.ts'
 export {
   type AttemptView,
+  type AuditAction,
   CLAIM_GRACE_MS,
   type DeliveryDetail,
   type DeliveryJobs,
@@ -115,6 +127,9 @@ export {
   type EndpointWithSecret,
   endpointView,
   MAX_ATTEMPTS_LISTED,
+  RESEAL_PAGE,
+  type ResealResult,
+  type RotateOptions,
   type SendResult,
   SWEEP_LIMIT,
   type SweepResult,

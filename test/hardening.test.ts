@@ -10,10 +10,12 @@
  * - the database replay store works inside an app transaction on PostgreSQL;
  * - delivery work fails closed when the tables lost their tenant column.
  */
+import { EncrypterToken } from '@strutvane/framework'
 import { runWithoutTenant, sql, unsafeRaw } from '@strutvane/framework/database'
 import { describe, expect, it } from 'vitest'
 import { DatabaseReceiptStore } from '../src/incoming/receipts.ts'
-import { verifySignature } from '../src/signature.ts'
+import { SecretBox } from '../src/secrets.ts'
+import { generateSecret, verifySignature } from '../src/signature.ts'
 import {
   ADMIN,
   actor,
@@ -116,12 +118,13 @@ describe('fan-out past the cap', () => {
     })
     await endpoint(fx, { url: 'https://a.example.com/in', events: ['invoice.refunded'] })
     // A second endpoint over the cap (a creation race, or a lowered cap).
-    const [first] = await fx.rows('webhook_endpoints')
+    const uuid = '0193b2a4-c0de-7000-8000-00000000000b'
     await fx.create('webhook_endpoints', {
+      uuid,
       url: 'https://b.example.com/in',
       description: '',
       events: JSON.stringify(['invoice.paid']),
-      secret: first?.['secret'],
+      secret: new SecretBox(() => fx.app.make(EncrypterToken)).seal(generateSecret(), uuid),
       previous_secret: null,
       previous_secret_until: null,
       disabled_reason: null,

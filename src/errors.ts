@@ -10,6 +10,7 @@
  * @module
  */
 import type { ValidationIssue } from '@strutvane/framework/contracts'
+import type { UniqueIndex } from './names.ts'
 
 /**
  * The stable problem codes.
@@ -314,7 +315,9 @@ export function isTransientConflict(error: unknown): boolean {
 
 /**
  * Did the database refuse a duplicate (the ORM's `UniqueViolationError`, or a driver error on a
- * direct statement)? Matched by name and code so every engine's shape counts.
+ * direct statement)? Matched by name and code so every engine's shape counts. **Any** unique
+ * index: code that settles a race on one index uses {@link isUniqueViolationOn} instead, so no
+ * other duplicate is swallowed.
  *
  * @example
  * if (isUniqueViolation(error)) return false
@@ -328,6 +331,86 @@ export function isUniqueViolation(error: unknown): boolean {
     code === '23505' ||
     code === 'SQLITE_CONSTRAINT_UNIQUE' ||
     code === 'ER_DUP_ENTRY'
+  )
+}
+
+/** node:sqlite's extended result code for a unique constraint (`SQLITE_CONSTRAINT_UNIQUE`). */
+const SQLITE_CONSTRAINT_UNIQUE = 2067
+
+/**
+ * Did the database refuse a duplicate on **this** unique index (RFC-0035 §6.7)? Both must hold,
+ * on the error or one of its causes (the ORM wraps the driver's error in its
+ * `UniqueViolationError`, whose `columns` leave the tenant column out):
+ *
+ * - **the engine's code:** PostgreSQL `23505`; MySQL / MariaDB `ER_DUP_ENTRY` or errno 1062;
+ *   SQLite `SQLITE_CONSTRAINT_UNIQUE` (better-sqlite3's code, or node:sqlite's extended result
+ *   code 2067 under `ERR_SQLITE_ERROR`);
+ * - **the index:** PostgreSQL's `constraint` field, or the key MySQL names at the end of its
+ *   message (`for key 'table.name'`, MariaDB without the table), equals `index.name`. SQLite names
+ *   columns, not the index (`UNIQUE constraint failed: t.tenant_id, t.slot`): every column must be
+ *   of `index.table`, and the columns other than `tenantColumn` must be exactly `index.columns`.
+ *
+ * So a duplicate on another index (an endpoint's uuid while settling a slot race, a primary key)
+ * is never mistaken for the race being settled: it is rethrown.
+ *
+ * @example
+ * catch (error) { if (!isUniqueViolationOn(error, ENDPOINT_SLOT_INDEX, 'tenant_id')) throw error }
+ */
+export function isUniqueViolationOn(
+  error: unknown,
+  index: UniqueIndex,
+  tenantColumn?: string,
+): boolean {
+  let current: unknown = error
+  for (let depth = 0; depth < 6 && typeof current === 'object' && current !== null; depth += 1) {
+    if (engineUnique(current) && namesIndex(current, index, tenantColumn)) return true
+    current = (current as { readonly cause?: unknown }).cause
+  }
+  return false
+}
+
+function engineUnique(error: object): boolean {
+  const fields = error as {
+    readonly code?: unknown
+    readonly errno?: unknown
+    readonly errcode?: unknown
+  }
+  return (
+    fields.code === '23505' ||
+    fields.code === 'ER_DUP_ENTRY' ||
+    fields.errno === 1062 ||
+    fields.code === 'SQLITE_CONSTRAINT_UNIQUE' ||
+    fields.errcode === SQLITE_CONSTRAINT_UNIQUE
+  )
+}
+
+function namesIndex(error: object, index: UniqueIndex, tenantColumn: string | undefined): boolean {
+  const fields = error as {
+    readonly constraint?: unknown
+    readonly message?: unknown
+    readonly sqlMessage?: unknown
+  }
+  if (fields.constraint === index.name) return true
+  const message =
+    typeof fields.sqlMessage === 'string'
+      ? fields.sqlMessage
+      : typeof fields.message === 'string'
+        ? fields.message
+        : ''
+  const key = /for key '([^']+)'\s*$/.exec(message)?.[1]
+  if (key !== undefined && key.slice(key.lastIndexOf('.') + 1) === index.name) return true
+  const listed = /UNIQUE constraint failed: (.+)$/m.exec(message)?.[1]
+  if (listed === undefined) return false
+  const columns: string[] = []
+  for (const part of listed.split(',')) {
+    const qualified = part.trim()
+    if (!qualified.startsWith(`${index.table}.`)) return false
+    const column = qualified.slice(index.table.length + 1)
+    if (column !== tenantColumn) columns.push(column)
+  }
+  return (
+    columns.length === index.columns.length &&
+    index.columns.every((column) => columns.includes(column))
   )
 }
 

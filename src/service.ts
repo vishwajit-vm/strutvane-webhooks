@@ -268,6 +268,50 @@ export interface SendResult {
   readonly deferred: number
 }
 
+/**
+ * Options of {@link WebhookService.rotateSecret}.
+ *
+ * @example
+ * const options: RotateOptions = { keepPrevious: false } // a leaked secret: revoke it at once
+ */
+export interface RotateOptions {
+  /**
+   * Keep sending the old secret next to the new one for `secrets.overlapHours` (default `true`).
+   * `false` revokes it at once.
+   */
+  readonly keepPrevious?: boolean
+}
+
+/**
+ * What {@link WebhookService.reseal} did in one tenant.
+ *
+ * @example
+ * (await service.reseal()).unreadable // 0
+ */
+export interface ResealResult {
+  /** Endpoints looked at. */
+  readonly endpoints: number
+  /** Endpoints whose secrets are now sealed with the current key. */
+  readonly resealed: number
+  /** Endpoints with a secret no key opens (left as they are; rotate their secrets). */
+  readonly unreadable: number
+  /** Endpoints rotated while the command ran (their values use the current key already). */
+  readonly changed: number
+}
+
+/** The changes to an endpoint that are logged for the audit (RFC-0035 §5.3). */
+export type AuditAction =
+  | 'endpoint.created'
+  | 'endpoint.secret_rotated'
+  | 'endpoint.deleted'
+  | 'endpoint.url_changed'
+  | 'endpoint.events_changed'
+  | 'endpoint.enabled'
+  | 'endpoint.disabled'
+
+/** How many endpoints `reseal()` reads at a time. */
+export const RESEAL_PAGE = 200
+
 /** One entry of the subscription cache: a tenant's subscribed events, until `expires`. */
 interface CachedSubscriptions {
   readonly events: ReadonlySet<string>
@@ -580,6 +624,7 @@ export class WebhookService {
     const limited = cap > 0 && this.#o.jobs.delays()
     const queued: string[] = []
     let deferred = 0
+    let earliest: number | undefined
     await store.transaction(async () => {
       // Precision: exact on SQLite (one writer); two simultaneous sends on PostgreSQL or MySQL can
       // each see the same free capacity. A fairness bound, like the claim-time cap.
@@ -598,12 +643,16 @@ export class WebhookService {
           ...(wait ? { deferredUntil: now + this.#deferMs() } : {}),
         })
         if (delivery === undefined) continue
+        const due = delivery.nextAttemptAt ?? now
+        earliest = earliest === undefined ? due : Math.min(earliest, due)
         if (wait) deferred += 1
         else {
           queued.push(delivery.id)
           free -= 1
         }
       }
+      // The tenant's due mark, in the same transaction: webhooks:retry visits it from then on.
+      if (earliest !== undefined) await store.markDue(earliest)
     })
     for (const id of queued) await this.#dispatch(id)
     if (deferred > 0)
@@ -673,7 +722,7 @@ export class WebhookService {
       // different APP_KEY. Retried like any failure (so one misconfigured worker doesn't disable
       // every endpoint it touches); only the normal failure threshold disables the endpoint.
       this.#o.logger.error('webhooks: an endpoint secret could not be decrypted', {
-        endpoint: endpoint.id,
+        endpoint: endpoint.uuid,
         hint: 'Check that every worker has the same APP_KEY, and that a replaced key is still listed in APP_PREVIOUS_KEYS.',
       })
     const started = clock()
@@ -774,7 +823,7 @@ export class WebhookService {
 
   /** The secrets to sign with: the current one, then the previous one while it overlaps. */
   #secretsOf(endpoint: StoredEndpoint, now: number): string[] | undefined {
-    const current = this.#o.box.open(endpoint.secret)
+    const current = this.#o.box.open(endpoint.secret, endpoint.uuid)
     if (current === undefined) return undefined
     const secrets = [current]
     if (
@@ -782,7 +831,7 @@ export class WebhookService {
       endpoint.previousSecretUntil !== undefined &&
       endpoint.previousSecretUntil > now
     ) {
-      const previous = this.#o.box.open(endpoint.previousSecret)
+      const previous = this.#o.box.open(endpoint.previousSecret, endpoint.uuid)
       if (previous !== undefined) secrets.push(previous)
     }
     return secrets
@@ -809,15 +858,17 @@ export class WebhookService {
       })
       return
     }
-    const failures = await store.recordFailure(endpoint.id, now)
+    const counted = (await store.recordFailure(endpoint.id, now)) ?? endpoint
+    const disableNow = this.#pastDisableRule(counted, now)
+    // The attempt within the current series: a manual retry starts a new series of maxAttempts
+    // (attempt numbers continue), with the backoff schedule from its start.
+    const inSeries = attempt - delivery.seriesStart
     const retry =
-      verdict.kind === 'retry' &&
-      attempt < settings.delivery.maxAttempts &&
-      failures < settings.endpoints.disableAfterFailures
+      verdict.kind === 'retry' && inSeries < settings.delivery.maxAttempts && !disableNow
     if (retry) {
       const delay = nextDelaySeconds(
         settings.delivery.backoff,
-        attempt,
+        inSeries,
         verdict.retryAfterSeconds,
         this.#o.random,
       )
@@ -850,20 +901,38 @@ export class WebhookService {
     const reason: DisableReason | undefined =
       verdict.kind === 'disable'
         ? verdict.reason
-        : failures >= settings.endpoints.disableAfterFailures
+        : disableNow
           ? verdict.error === 'secret_unreadable'
             ? 'secret_unreadable'
             : 'failures'
           : undefined
-    if (reason !== undefined) await this.#disable(endpoint.id, reason, now)
+    if (reason !== undefined) await this.#disable(endpoint, reason, now)
   }
 
-  async #disable(endpointId: string, reason: DisableReason, now: number): Promise<boolean> {
+  /**
+   * The disable rule (RFC-0035 §6.4): at least `disableAfterFailures` failed attempts in a row
+   * **and** at least `disableAfterHours` since the endpoint's last success (or its registration,
+   * when it never succeeded). Failures alone would disable a busy endpoint after a minute of
+   * downtime; the time alone would disable one that is rarely sent to.
+   */
+  #pastDisableRule(endpoint: StoredEndpoint, now: number): boolean {
+    const { disableAfterFailures, disableAfterHours } = this.#o.settings.endpoints
+    if (endpoint.consecutiveFailures < disableAfterFailures) return false
+    const since = Math.max(endpoint.lastSuccessAt ?? 0, endpoint.createdAt)
+    return now - since >= disableAfterHours * 3_600_000
+  }
+
+  async #disable(endpoint: StoredEndpoint, reason: DisableReason, now: number): Promise<boolean> {
     const { store, logger } = this.#o
+    const endpointId = endpoint.id
     if (!(await store.disableEndpoint(endpointId, reason, now))) return false
     this.#forgetSubscriptions()
     const cancelled = await store.cancelPending(endpointId, now)
-    logger.warn('webhooks: an endpoint was disabled', { endpoint: endpointId, reason, cancelled })
+    logger.warn('webhooks: an endpoint was disabled', {
+      endpoint: endpoint.uuid,
+      reason,
+      cancelled,
+    })
     const bus = this.#o.bus()
     if (bus !== undefined) {
       const tenant = currentTenant()
@@ -907,6 +976,7 @@ export class WebhookService {
         await this.#dispatch(next)
         queued += 1
       }
+      await store.settleDue()
       return { attempted: 0, succeeded: 0, queued }
     }
     const due = await store.due(now(), limit)
@@ -919,6 +989,8 @@ export class WebhookService {
       attempted += 1
       if (verdict.kind === 'succeeded') succeeded += 1
     }
+    // The tenant's due mark: its earliest remaining due time, or cleared when nothing waits.
+    await store.settleDue()
     return { attempted, succeeded }
   }
 
@@ -1008,18 +1080,24 @@ export class WebhookService {
   }
 
   /**
-   * Create an endpoint with a new secret, shown once.
+   * Create an endpoint with a new secret, shown once. Its public id is a fresh UUIDv7, and the
+   * secret is sealed for it (RFC-0035 §5.3). Logged for the audit (`endpoint.created`, with
+   * `actor`'s id; never the URL or the secret).
    *
-   * @throws WebhooksError `webhooks_limit_reached`
+   * @throws WebhooksError `webhooks_limit_reached`, `webhooks_conflict`
    * @example
-   * const { endpoint, secret } = await service.createEndpoint({ url, description: '', events: ['invoice.paid'] })
+   * const { endpoint, secret } = await service.createEndpoint({ url, description: '', events: ['invoice.paid'] }, ctx.user)
    */
-  async createEndpoint(draft: EndpointDraft): Promise<EndpointWithSecret> {
+  async createEndpoint(
+    draft: EndpointDraft,
+    actor: Actor | null = null,
+  ): Promise<EndpointWithSecret> {
     this.#ready()
     const { store, settings, box } = this.#o
     const cap = settings.endpoints.maxPerTenant
+    const uuid = this.#o.ids().toLowerCase()
     const secret = generateSecret()
-    const sealed = box.seal(secret)
+    const sealed = box.seal(secret, uuid)
     // Each endpoint takes the lowest free slot from 1 to the cap; the unique (tenant, slot) index
     // lets only one of two concurrent creates have a slot, and the loser looks again. So the cap
     // holds under any concurrency, on every engine, without locks.
@@ -1036,6 +1114,7 @@ export class WebhookService {
       if (slot > cap) throw new WebhooksError('webhooks_limit_reached')
       const now = this.#o.now()
       const endpoint = await store.insertEndpoint({
+        uuid,
         url: draft.url,
         description: draft.description,
         events: draft.events.slice(0, MAX_SUBSCRIPTIONS),
@@ -1045,6 +1124,7 @@ export class WebhookService {
       })
       if (endpoint === undefined) continue
       this.#forgetSubscriptions()
+      this.#audit('endpoint.created', endpoint, actor)
       return { endpoint: endpointView(endpoint), secret }
     }
     throw new WebhooksError('webhooks_conflict', {
@@ -1065,6 +1145,19 @@ export class WebhookService {
     return store.tenants()
   }
 
+  /**
+   * The tenants with deliveries due by now (their `next_due_at` has come): the ones
+   * `webhooks:retry` visits without `--tenant`. Empty without tenancy or before the migration.
+   *
+   * @example
+   * for (const tenant of await service.dueTenants()) await runWithTenant(tenant, () => service.sweep())
+   */
+  async dueTenants(): Promise<string[]> {
+    const { store, tenancy } = this.#o
+    if (!tenancy || !store.tenantListInstalled()) return []
+    return store.dueTenants(this.#o.now())
+  }
+
   /** One endpoint of the tenant. */
   async findEndpoint(id: string): Promise<EndpointView | undefined> {
     this.#ready()
@@ -1081,13 +1174,18 @@ export class WebhookService {
 
   /**
    * Change an endpoint. `enabled: true` re-enables it and resets its failure count; `false`
-   * disables it by hand (pending deliveries are cancelled).
+   * disables it by hand (pending deliveries are cancelled). A URL change, a change of events and
+   * enabling or disabling are logged for the audit, with `actor`'s id (never the URL).
    *
    * @throws WebhooksError `webhooks_not_found`
    * @example
-   * await service.updateEndpoint('3', { enabled: true })
+   * await service.updateEndpoint('3', { enabled: true }, ctx.user)
    */
-  async updateEndpoint(id: string, patch: EndpointPatch): Promise<EndpointView> {
+  async updateEndpoint(
+    id: string,
+    patch: EndpointPatch,
+    actor: Actor | null = null,
+  ): Promise<EndpointView> {
     this.#ready()
     const { store } = this.#o
     const now = this.#o.now()
@@ -1104,19 +1202,31 @@ export class WebhookService {
     if (Object.keys(changes).length > 0 && !(await store.updateEndpoint(id, changes, now)))
       throw new WebhooksError('webhooks_not_found')
     this.#forgetSubscriptions()
-    if (patch.enabled === false) await this.#disable(id, 'manual', now)
+    if (patch.url !== undefined && patch.url !== existing.url)
+      this.#audit('endpoint.url_changed', existing, actor)
+    if (patch.events !== undefined) this.#audit('endpoint.events_changed', existing, actor)
+    if (patch.enabled === true && existing.disabledReason !== undefined)
+      this.#audit('endpoint.enabled', existing, actor)
+    if (patch.enabled === false && (await this.#disable(existing, 'manual', now)))
+      this.#audit('endpoint.disabled', existing, actor)
     return this.#mustFind(id)
   }
 
   /**
    * Replace an endpoint's secret. The old one keeps being sent next to the new one for
-   * `secrets.overlapHours`, so the receiver can switch without dropping a message.
+   * `secrets.overlapHours`, so the receiver can switch without dropping a message;
+   * `{ keepPrevious: false }` revokes it at once instead (a leaked secret). Logged for the audit
+   * (`endpoint.secret_rotated`, with `actor`'s id; never a secret).
    *
-   * @throws WebhooksError `webhooks_not_found`
+   * @throws WebhooksError `webhooks_not_found`, `webhooks_conflict` (a concurrent rotation)
    * @example
-   * const { secret } = await service.rotateSecret('3')
+   * const { secret } = await service.rotateSecret('3', { keepPrevious: false }, ctx.user)
    */
-  async rotateSecret(id: string): Promise<EndpointWithSecret> {
+  async rotateSecret(
+    id: string,
+    options: RotateOptions = {},
+    actor: Actor | null = null,
+  ): Promise<EndpointWithSecret> {
     this.#ready()
     const { store, box, settings } = this.#o
     const now = this.#o.now()
@@ -1125,9 +1235,12 @@ export class WebhookService {
     const secret = generateSecret()
     const overlapMs = settings.secrets.overlapHours * 3_600_000
     // An unreadable current secret is not kept as "previous": it could never sign anything.
-    const keep = overlapMs > 0 && box.open(existing.secret) !== undefined
+    const keep =
+      options.keepPrevious !== false &&
+      overlapMs > 0 &&
+      box.open(existing.secret, existing.uuid) !== undefined
     const changes: Mutable<EndpointChanges> = {
-      secret: box.seal(secret),
+      secret: box.seal(secret, existing.uuid),
       previous_secret: keep ? existing.secret : null,
       previous_secret_until: keep ? now + overlapMs : null,
     }
@@ -1148,20 +1261,111 @@ export class WebhookService {
     }
     // Rotating can re-enable an endpoint (secret_unreadable).
     this.#forgetSubscriptions()
+    this.#audit('endpoint.secret_rotated', existing, actor, { keptPrevious: keep })
     return { endpoint: await this.#mustFind(id), secret }
   }
 
   /**
-   * Delete an endpoint with its delivery log.
+   * Delete an endpoint with its delivery log. Logged for the audit (`endpoint.deleted`).
    *
    * @throws WebhooksError `webhooks_not_found`
    * @example
-   * await service.deleteEndpoint('3')
+   * await service.deleteEndpoint('3', ctx.user)
    */
-  async deleteEndpoint(id: string): Promise<void> {
+  async deleteEndpoint(id: string, actor: Actor | null = null): Promise<void> {
     this.#ready()
-    if (!(await this.#o.store.deleteEndpoint(id))) throw new WebhooksError('webhooks_not_found')
+    const existing = await this.#o.store.findEndpoint(id)
+    if (existing === undefined || !(await this.#o.store.deleteEndpoint(id)))
+      throw new WebhooksError('webhooks_not_found')
     this.#forgetSubscriptions()
+    this.#audit('endpoint.deleted', existing, actor)
+  }
+
+  /**
+   * Seal every secret of the current tenant's endpoints again with the app's current key
+   * (`node strut webhooks:reseal`, a step of an `APP_KEY` rotation, RFC-0035 §5.3): the current
+   * secret, and the previous one while its overlap lasts. A previous secret whose overlap has
+   * ended is cleared (it never signs again). Idempotent: run it again at any time.
+   *
+   * - A value that can't be opened (sealed with a key the app no longer has, or tampered with)
+   *   is left as it is, and its endpoint counted in `unreadable` (logged by uuid): rotate that
+   *   endpoint's secret. The other value of the endpoint is still re-sealed when it opens.
+   * - A rotation at the same moment wins (`changed`): its values use the current key already.
+   *
+   * @example
+   * await service.reseal() // { endpoints: 3, resealed: 3, unreadable: 0, changed: 0 }
+   */
+  async reseal(): Promise<ResealResult> {
+    this.#ready()
+    const { store, box } = this.#o
+    const now = this.#o.now()
+    let endpoints = 0
+    let resealed = 0
+    let unreadable = 0
+    let changed = 0
+    let after = 0
+    for (;;) {
+      const page = await store.endpointsAfter(after, RESEAL_PAGE)
+      for (const endpoint of page) {
+        endpoints += 1
+        after = Number(endpoint.id)
+        const current = box.open(endpoint.secret, endpoint.uuid)
+        const overlapping =
+          endpoint.previousSecret !== undefined &&
+          endpoint.previousSecretUntil !== undefined &&
+          endpoint.previousSecretUntil > now
+        const previous =
+          overlapping && endpoint.previousSecret !== undefined
+            ? box.open(endpoint.previousSecret, endpoint.uuid)
+            : undefined
+        if (current === undefined || (overlapping && previous === undefined)) {
+          unreadable += 1
+          this.#o.logger.warn('webhooks: an endpoint secret could not be re-sealed', {
+            endpoint: endpoint.uuid,
+            hint: 'Rotate this endpoint’s secret (POST …/rotate), or keep the old key in APP_PREVIOUS_KEYS.',
+          })
+        }
+        // Nothing to write without the current secret; an unreadable previous one stays as it is.
+        if (current === undefined) continue
+        const written = await store.resealEndpoint(
+          endpoint.id,
+          { secret: endpoint.secret, previousSecret: endpoint.previousSecret },
+          {
+            secret: box.seal(current, endpoint.uuid),
+            previousSecret: !overlapping
+              ? null
+              : previous === undefined
+                ? (endpoint.previousSecret ?? null)
+                : box.seal(previous, endpoint.uuid),
+            previousSecretUntil: overlapping ? (endpoint.previousSecretUntil ?? null) : null,
+          },
+        )
+        if (written) resealed += 1
+        else changed += 1
+      }
+      if (page.length < RESEAL_PAGE) break
+    }
+    return { endpoints, resealed, unreadable, changed }
+  }
+
+  /**
+   * One audit line through the framework logger: the action, the endpoint's uuid, the actor's id
+   * (null for app code) and the tenant. Never the URL (it can hold a token) or a secret.
+   */
+  #audit(
+    action: AuditAction,
+    endpoint: StoredEndpoint,
+    actor: Actor | null,
+    extra: Readonly<Record<string, boolean>> = {},
+  ): void {
+    const tenant = currentTenant()
+    this.#o.logger.info('webhooks: audit', {
+      action,
+      endpoint: endpoint.uuid,
+      actor: actor === null ? null : String(actor.id),
+      ...(tenant === undefined ? {} : { tenant }),
+      ...extra,
+    })
   }
 
   /**

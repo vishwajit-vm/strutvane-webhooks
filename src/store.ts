@@ -14,8 +14,17 @@
  * @module
  */
 import { type SqlFragment, sql } from '@strutvane/framework/database'
-import { isTransientConflict, isUniqueViolation } from './errors.ts'
-import { ATTEMPTS_TABLE, DELIVERIES_TABLE, ENDPOINTS_TABLE, TENANTS_TABLE } from './names.ts'
+import { isTransientConflict, isUniqueViolationOn } from './errors.ts'
+import {
+  ATTEMPT_NUMBER_INDEX,
+  ATTEMPTS_TABLE,
+  DELIVERIES_TABLE,
+  DELIVERY_MESSAGE_INDEX,
+  ENDPOINT_SLOT_INDEX,
+  ENDPOINTS_TABLE,
+  TENANT_KEY_INDEX,
+  TENANTS_TABLE,
+} from './names.ts'
 import {
   hasTable,
   type ModelRow,
@@ -24,6 +33,7 @@ import {
   type RowQuery,
   rowModel,
   runStatement,
+  tenantColumnOf,
   tenantCondition,
   textValue,
 } from './orm.ts'
@@ -58,6 +68,8 @@ export type AttemptOutcome = 'succeeded' | 'failed'
  */
 export interface StoredEndpoint {
   readonly id: string
+  /** The public id (UUIDv7), also the purpose of its sealed secrets. */
+  readonly uuid: string
   readonly url: string
   readonly description: string
   readonly events: readonly string[]
@@ -86,6 +98,11 @@ export interface StoredDelivery {
   readonly payload: string
   readonly status: DeliveryStatus
   readonly attempts: number
+  /**
+   * The attempt count when the current series began: 0, or the count at the last manual retry
+   * (which grants a new series of `maxAttempts`, RFC-0035 §8).
+   */
+  readonly seriesStart: number
   readonly nextAttemptAt: number | undefined
   readonly claimedUntil: number | undefined
   readonly lastStatus: number | undefined
@@ -233,6 +250,7 @@ export class WebhookStore {
    * transaction, so the violation doesn't abort an outer one on PostgreSQL.
    */
   async insertEndpoint(values: {
+    readonly uuid: string
     readonly url: string
     readonly description: string
     readonly events: readonly string[]
@@ -244,6 +262,7 @@ export class WebhookStore {
     try {
       row = await this.transaction(() =>
         this.#endpoints.forceCreate({
+          uuid: values.uuid,
           url: values.url,
           description: values.description,
           events: JSON.stringify(values.events),
@@ -260,7 +279,9 @@ export class WebhookStore {
         }),
       )
     } catch (error) {
-      if (isUniqueViolation(error)) return undefined
+      // Only the slot index settles the race; any other duplicate (the uuid) is a real error.
+      if (isUniqueViolationOn(error, ENDPOINT_SLOT_INDEX, tenantColumnSafe(this.#endpoints)))
+        return undefined
       throw error
     }
     return toEndpoint(row)
@@ -280,16 +301,104 @@ export class WebhookStore {
   async rememberTenant(tenant: string, now: number): Promise<void> {
     const model = rowModel(TENANTS_TABLE)
     try {
-      await model.transaction(() => model.forceCreate({ tenant_key: tenant, registered_at: now }))
+      await model.transaction(() =>
+        model.forceCreate({ tenant_key: tenant, registered_at: now, next_due_at: null }),
+      )
     } catch (error) {
-      if (!isUniqueViolation(error)) throw error
+      if (!isUniqueViolationOn(error, TENANT_KEY_INDEX)) throw error
     }
   }
 
-  /** Every tenant recorded by {@link rememberTenant}, oldest first. */
+  /**
+   * Every tenant recorded by {@link rememberTenant}, in a stable order (oldest first), so a
+   * maintenance run that stopped can go on with `--resume-after`.
+   */
   async tenants(): Promise<string[]> {
     const rows = await rowModel(TENANTS_TABLE).query().orderBy('id', 'asc').get()
     return rows.map((row) => textValue(row['tenant_key']) ?? '').filter((key) => key !== '')
+  }
+
+  /**
+   * The tenants with work due by `now` (`next_due_at <= now`), oldest first: the only ones
+   * `webhooks:retry` visits without `--tenant`.
+   */
+  async dueTenants(now: number): Promise<string[]> {
+    const rows = await rowModel(TENANTS_TABLE)
+      .query()
+      .whereNotNull('next_due_at')
+      .where('next_due_at', '<=', now)
+      .orderBy('id', 'asc')
+      .get()
+    return rows.map((row) => textValue(row['tenant_key']) ?? '').filter((key) => key !== '')
+  }
+
+  /**
+   * Note that the current tenant has a delivery due at `due`: its `next_due_at` becomes the
+   * earlier of the two (RFC-0035 §4). Call it in the same transaction as the write that made the
+   * delivery due (an insert, a reschedule, a deferral), so the mark and the delivery commit
+   * together. Nothing to do without a tenant (no tenancy) or before the table exists.
+   */
+  async markDue(due: number): Promise<void> {
+    const tenant = this.#tenant()
+    if (tenant === undefined || !this.tenantListInstalled()) return
+    const model = rowModel(TENANTS_TABLE)
+    const column = sql.id('next_due_at')
+    await runStatement(
+      model,
+      'webhooks: note when the tenant has a delivery due',
+      sql`UPDATE ${sql.id(TENANTS_TABLE)} SET ${column} = CASE WHEN ${column} IS NULL OR ${column} > ${due} THEN ${due} ELSE ${column} END WHERE ${sql.id('tenant_key')} = ${tenant}`,
+      { tenantId: tenant },
+    )
+  }
+
+  /**
+   * After a sweep: set the current tenant's `next_due_at` to its earliest remaining due time (a
+   * pending delivery's next attempt, or a live claim's end, after which another worker may take
+   * it over), or clear it when nothing is pending or in flight. The tenant row is locked first
+   * (a no-op `UPDATE`), and the earliest time is read after the lock: a delivery written before
+   * the lock has committed and is counted, and one written after it waits for this transaction,
+   * then lowers the mark again (`markDue`). So a due delivery is never left unmarked.
+   */
+  async settleDue(): Promise<number | undefined> {
+    const tenant = this.#tenant()
+    if (tenant === undefined || !this.tenantListInstalled()) return undefined
+    const list = rowModel(TENANTS_TABLE)
+    const deliveries = this.#deliveries
+    const scope = tenantCondition(deliveries, tenant)
+    const mark = sql.id('next_due_at')
+    const key = sql`${sql.id('tenant_key')} = ${tenant}`
+    return this.transaction(async () => {
+      await runStatement(
+        list,
+        'webhooks: lock the tenant’s due mark',
+        sql`UPDATE ${sql.id(TENANTS_TABLE)} SET ${mark} = ${mark} WHERE ${key}`,
+        scope.options,
+      )
+      const earliest = await runStatement(
+        deliveries,
+        'webhooks: read the tenant’s earliest due delivery',
+        sql`SELECT MIN(${sql.id('next_attempt_at')}) AS ${sql.id('pending')} FROM ${sql.id(DELIVERIES_TABLE)} WHERE ${scope.where}${sql.id('status')} = ${'pending'}`,
+        scope.options,
+      )
+      const claimed = await runStatement(
+        deliveries,
+        'webhooks: read the tenant’s earliest claim end',
+        sql`SELECT MIN(${sql.id('claimed_until')}) AS ${sql.id('sending')} FROM ${sql.id(DELIVERIES_TABLE)} WHERE ${scope.where}${sql.id('status')} = ${'sending'}`,
+        scope.options,
+      )
+      const times = [
+        numberValue(earliest.rows[0]?.['pending']),
+        numberValue(claimed.rows[0]?.['sending']),
+      ].filter((time): time is number => time !== undefined)
+      const next = times.length === 0 ? undefined : Math.min(...times)
+      await runStatement(
+        list,
+        'webhooks: set the tenant’s due mark after a sweep',
+        sql`UPDATE ${sql.id(TENANTS_TABLE)} SET ${mark} = ${next ?? null} WHERE ${key}`,
+        scope.options,
+      )
+      return next
+    })
   }
 
   /** One endpoint of the tenant, or `undefined`. */
@@ -377,6 +486,52 @@ export class WebhookStore {
   }
 
   /**
+   * Up to `limit` of the tenant's endpoints with an id above `afterId`, in id order: the pages
+   * `webhooks:reseal` walks (whatever the endpoint cap, every row is visited).
+   */
+  async endpointsAfter(afterId: number, limit: number): Promise<StoredEndpoint[]> {
+    const rows = await this.#endpoints
+      .query()
+      .where('id', '>', afterId)
+      .orderBy('id', 'asc')
+      .limit(limit)
+      .get()
+    return rows.map(toEndpoint)
+  }
+
+  /**
+   * Store an endpoint's secrets sealed again, only while both stored values are still the ones
+   * read (`expected`): a rotation in the meantime wins, and its values are sealed with the
+   * current key already. `changed_at` is left alone (the secrets themselves did not change).
+   * `true` when written.
+   */
+  async resealEndpoint(
+    id: string,
+    expected: { readonly secret: string; readonly previousSecret: string | undefined },
+    values: {
+      readonly secret: string
+      readonly previousSecret: string | null
+      readonly previousSecretUntil: number | null
+    },
+  ): Promise<boolean> {
+    const key = idNumber(id)
+    if (key === undefined) return false
+    const model = this.#endpoints
+    const tenant = tenantCondition(model, this.#tenant())
+    const previous =
+      expected.previousSecret === undefined
+        ? sql`${sql.id('previous_secret')} IS NULL`
+        : sql`${sql.id('previous_secret')} = ${expected.previousSecret}`
+    const result = await runStatement(
+      model,
+      'webhooks: re-seal an endpoint’s secrets with the current key',
+      sql`UPDATE ${sql.id(ENDPOINTS_TABLE)} SET ${sql.id('secret')} = ${values.secret}, ${sql.id('previous_secret')} = ${values.previousSecret}, ${sql.id('previous_secret_until')} = ${values.previousSecretUntil} WHERE ${tenant.where}${sql.id('id')} = ${key} AND ${sql.id('secret')} = ${expected.secret} AND ${previous}`,
+      tenant.options,
+    )
+    return result.rowsAffected === 1
+  }
+
+  /**
    * Disable an endpoint that is still enabled. `true` when this call disabled it (so exactly one
    * caller emits the event and cancels the pending deliveries).
    */
@@ -403,9 +558,10 @@ export class WebhookStore {
 
   /**
    * Count one failed attempt atomically (`consecutive_failures + 1`, so parallel failures each
-   * count) and return the new count.
+   * count) and return the endpoint as it is now (the new count, its last success), or
+   * `undefined` when it was deleted meanwhile.
    */
-  async recordFailure(id: string, now: number): Promise<number> {
+  async recordFailure(id: string, now: number): Promise<StoredEndpoint | undefined> {
     const model = this.#endpoints
     const tenant = tenantCondition(model, this.#tenant())
     await runStatement(
@@ -414,7 +570,7 @@ export class WebhookStore {
       sql`UPDATE ${sql.id(ENDPOINTS_TABLE)} SET ${sql.id('consecutive_failures')} = ${sql.id('consecutive_failures')} + 1, ${sql.id('last_failure_at')} = ${now} WHERE ${tenant.where}${sql.id('id')} = ${Number(id)}`,
       tenant.options,
     )
-    return (await this.findEndpoint(id))?.consecutiveFailures ?? 0
+    return this.findEndpoint(id)
   }
 
   /**
@@ -513,6 +669,7 @@ export class WebhookStore {
           payload: values.payload,
           status: 'pending',
           attempts: 0,
+          series_start: 0,
           next_attempt_at: values.deferredUntil ?? values.now,
           deferred_at: values.deferredUntil === undefined ? null : values.now,
           claimed_until: null,
@@ -524,7 +681,8 @@ export class WebhookStore {
       )
       return toDelivery(row)
     } catch (error) {
-      if (isUniqueViolation(error)) return undefined
+      if (isUniqueViolationOn(error, DELIVERY_MESSAGE_INDEX, tenantColumnSafe(this.#deliveries)))
+        return undefined
       throw error
     }
   }
@@ -645,17 +803,20 @@ export class WebhookStore {
     const model = this.#deliveries
     const tenant = tenantCondition(model, this.#tenant())
     const statement = sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${'pending'}, ${sql.id('next_attempt_at')} = ${until}, ${sql.id('claimed_until')} = ${null}, ${sql.id('deferred_at')} = COALESCE(${sql.id('deferred_at')}, ${now}) WHERE ${tenant.where}${sql.id('id')} = ${key} AND ((${sql.id('status')} = ${'pending'} AND ${sql.id('next_attempt_at')} <= ${now}) OR (${sql.id('status')} = ${'sending'} AND ${sql.id('claimed_until')} < ${now}))`
-    const affected = await retryTransient(
-      () =>
-        runStatement(
-          model,
-          'webhooks: defer a delivery over the in-flight cap',
-          statement,
-          tenant.options,
-        ),
-      0,
-    )
-    return affected === 1
+    return this.transaction(async () => {
+      const affected = await retryTransient(
+        () =>
+          runStatement(
+            model,
+            'webhooks: defer a delivery over the in-flight cap',
+            statement,
+            tenant.options,
+          ),
+        0,
+      )
+      if (affected === 1) await this.markDue(until)
+      return affected === 1
+    })
   }
 
   /**
@@ -675,17 +836,22 @@ export class WebhookStore {
         .first()
       if (oldest === undefined) return undefined
       const id = String(oldest['id'])
-      const affected = await retryTransient(
-        () =>
-          runStatement(
-            model,
-            'webhooks: hand a freed slot to a deferred delivery',
-            sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('next_attempt_at')} = ${now}, ${sql.id('deferred_at')} = ${null} WHERE ${tenant.where}${sql.id('id')} = ${Number(id)} AND ${sql.id('status')} = ${'pending'} AND ${sql.id('deferred_at')} IS NOT NULL`,
-            tenant.options,
-          ),
-        0,
-      )
-      if (affected === 1) return id
+      const taken = await this.transaction(async () => {
+        const affected = await retryTransient(
+          () =>
+            runStatement(
+              model,
+              'webhooks: hand a freed slot to a deferred delivery',
+              sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('next_attempt_at')} = ${now}, ${sql.id('deferred_at')} = ${null} WHERE ${tenant.where}${sql.id('id')} = ${Number(id)} AND ${sql.id('status')} = ${'pending'} AND ${sql.id('deferred_at')} IS NOT NULL`,
+              tenant.options,
+            ),
+          0,
+        )
+        // Due now: if its job is lost, the next sweep must still visit this tenant.
+        if (affected === 1) await this.markDue(now)
+        return affected === 1
+      })
+      if (taken) return id
     }
     return undefined
   }
@@ -697,13 +863,23 @@ export class WebhookStore {
   async finish(id: string, attempt: number, result: DeliveryResult): Promise<boolean> {
     const model = this.#deliveries
     const tenant = tenantCondition(model, this.#tenant())
-    const written = await runStatement(
-      model,
-      'webhooks: finish a delivery attempt',
-      sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${result.status}, ${sql.id('next_attempt_at')} = ${result.nextAttemptAt}, ${sql.id('claimed_until')} = ${null}, ${sql.id('last_status')} = ${result.lastStatus}, ${sql.id('last_error')} = ${result.lastError}, ${sql.id('finished_at')} = ${result.finishedAt} WHERE ${tenant.where}${sql.id('id')} = ${Number(id)} AND ${sql.id('status')} = ${'sending'} AND ${sql.id('attempts')} = ${attempt}`,
-      tenant.options,
-    )
-    return written.rowsAffected === 1
+    const write = async (): Promise<boolean> => {
+      const written = await runStatement(
+        model,
+        'webhooks: finish a delivery attempt',
+        sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${result.status}, ${sql.id('next_attempt_at')} = ${result.nextAttemptAt}, ${sql.id('claimed_until')} = ${null}, ${sql.id('last_status')} = ${result.lastStatus}, ${sql.id('last_error')} = ${result.lastError}, ${sql.id('finished_at')} = ${result.finishedAt} WHERE ${tenant.where}${sql.id('id')} = ${Number(id)} AND ${sql.id('status')} = ${'sending'} AND ${sql.id('attempts')} = ${attempt}`,
+        tenant.options,
+      )
+      return written.rowsAffected === 1
+    }
+    const due = result.status === 'pending' ? result.nextAttemptAt : null
+    if (due === null) return write()
+    // A rescheduled attempt: the tenant's due mark moves with it, in the same transaction.
+    return this.transaction(async () => {
+      const written = await write()
+      if (written) await this.markDue(due)
+      return written
+    })
   }
 
   /** Record one attempt (a duplicate attempt number, from a lost race, is ignored). */
@@ -727,7 +903,8 @@ export class WebhookStore {
         error: values.error ?? null,
       })
     } catch (error) {
-      if (!isUniqueViolation(error)) throw error
+      if (!isUniqueViolationOn(error, ATTEMPT_NUMBER_INDEX, tenantColumnSafe(this.#attempts)))
+        throw error
     }
   }
 
@@ -745,21 +922,26 @@ export class WebhookStore {
   }
 
   /**
-   * Put a failed or cancelled delivery back in the queue (a manual retry: one more attempt).
-   * `true` when this call did it.
+   * Put a failed or cancelled delivery back in the queue, due now, with a new series of attempts
+   * (a manual retry, RFC-0035 §8): `series_start` becomes the attempts made so far, so attempt
+   * numbers continue (`(delivery_id, attempt)` stays unique) while the attempt limit and the
+   * backoff count from the new series. `true` when this call did it.
    */
   async requeue(id: string, now: number): Promise<boolean> {
     const key = idNumber(id)
     if (key === undefined) return false
     const model = this.#deliveries
     const tenant = tenantCondition(model, this.#tenant())
-    const result = await runStatement(
-      model,
-      'webhooks: retry a delivery',
-      sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${'pending'}, ${sql.id('next_attempt_at')} = ${now}, ${sql.id('finished_at')} = ${null} WHERE ${tenant.where}${sql.id('id')} = ${key} AND ${sql.id('status')} IN (${'failed'}, ${'cancelled'})`,
-      tenant.options,
-    )
-    return result.rowsAffected === 1
+    return this.transaction(async () => {
+      const result = await runStatement(
+        model,
+        'webhooks: retry a delivery',
+        sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${'pending'}, ${sql.id('series_start')} = ${sql.id('attempts')}, ${sql.id('next_attempt_at')} = ${now}, ${sql.id('deferred_at')} = ${null}, ${sql.id('finished_at')} = ${null} WHERE ${tenant.where}${sql.id('id')} = ${key} AND ${sql.id('status')} IN (${'failed'}, ${'cancelled'})`,
+        tenant.options,
+      )
+      if (result.rowsAffected === 1) await this.markDue(now)
+      return result.rowsAffected === 1
+    })
   }
 
   /**
@@ -806,6 +988,18 @@ async function retryTransient(
   return fallback
 }
 
+/**
+ * The table's tenant column, or `undefined` (no tenancy, or a table missing from the snapshot:
+ * a unique-violation check must never throw a second error).
+ */
+function tenantColumnSafe(model: RowModel): string | undefined {
+  try {
+    return tenantColumnOf(model)
+  } catch {
+    return undefined
+  }
+}
+
 /** A path or cursor id as a positive integer, or `undefined` (never passed to SQL unchecked). */
 export function idNumber(value: string): number | undefined {
   if (!/^[1-9][0-9]{0,15}$/.test(value)) return undefined
@@ -845,6 +1039,7 @@ function toEndpoint(row: ModelRow): StoredEndpoint {
   const reason = textValue(row['disabled_reason'])
   return {
     id: String(row['id']),
+    uuid: String(row['uuid'] ?? ''),
     url: String(row['url'] ?? ''),
     description: String(row['description'] ?? ''),
     events: events(row['events']),
@@ -878,6 +1073,7 @@ function toDelivery(row: ModelRow): StoredDelivery {
       ? (status as DeliveryStatus)
       : 'failed',
     attempts: numberValue(row['attempts']) ?? 0,
+    seriesStart: numberValue(row['series_start']) ?? 0,
     nextAttemptAt: numberValue(row['next_attempt_at']),
     claimedUntil: numberValue(row['claimed_until']),
     lastStatus: numberValue(row['last_status']),

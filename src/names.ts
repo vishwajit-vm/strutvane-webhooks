@@ -28,6 +28,65 @@ export const RECEIPTS_TABLE = 'webhook_receipts'
  */
 export const TENANTS_TABLE = 'webhook_tenants'
 
+/**
+ * A unique index of the package's tables, by the name the migration gives it.
+ *
+ * The names are explicit (not the schema builder's convention, which includes the tenant column's
+ * name) so a race on one index can be recognised by name on PostgreSQL and MySQL, and by its
+ * columns on SQLite (whose message names columns, not the index): see `isUniqueViolationOn`.
+ *
+ * @example
+ * isUniqueViolationOn(error, ENDPOINT_SLOT_INDEX, 'tenant_id')
+ */
+export interface UniqueIndex {
+  readonly table: string
+  readonly name: string
+  /** The index's columns, without the tenant column a tenancy app puts first. */
+  readonly columns: readonly string[]
+}
+
+/** `(tenant, slot)` on the endpoints: the endpoint cap under concurrent creates (RFC-0035 §6.7). */
+export const ENDPOINT_SLOT_INDEX: UniqueIndex = Object.freeze({
+  table: 'webhook_endpoints',
+  name: 'webhook_endpoints_slot_unique',
+  columns: Object.freeze(['slot']),
+})
+
+/** `(tenant, uuid)` on the endpoints: the endpoint's public id. */
+export const ENDPOINT_UUID_INDEX: UniqueIndex = Object.freeze({
+  table: 'webhook_endpoints',
+  name: 'webhook_endpoints_uuid_unique',
+  columns: Object.freeze(['uuid']),
+})
+
+/** `(tenant, endpoint_id, message_id)`: one delivery per message and endpoint. */
+export const DELIVERY_MESSAGE_INDEX: UniqueIndex = Object.freeze({
+  table: 'webhook_deliveries',
+  name: 'webhook_deliveries_message_unique',
+  columns: Object.freeze(['endpoint_id', 'message_id']),
+})
+
+/** `(tenant, delivery_id, attempt)`: one row per attempt number. */
+export const ATTEMPT_NUMBER_INDEX: UniqueIndex = Object.freeze({
+  table: 'webhook_attempts',
+  name: 'webhook_attempts_attempt_unique',
+  columns: Object.freeze(['delivery_id', 'attempt']),
+})
+
+/** `(source, message_id)` on the incoming receipts: replay protection. */
+export const RECEIPT_INDEX: UniqueIndex = Object.freeze({
+  table: 'webhook_receipts',
+  name: 'webhook_receipts_message_unique',
+  columns: Object.freeze(['source', 'message_id']),
+})
+
+/** `tenant_key` on the tenant list. */
+export const TENANT_KEY_INDEX: UniqueIndex = Object.freeze({
+  table: 'webhook_tenants',
+  name: 'webhook_tenants_key_unique',
+  columns: Object.freeze(['tenant_key']),
+})
+
 /** The queue job name (stable: it travels in job payloads). */
 export const DELIVER_JOB = 'webhooks.deliver'
 

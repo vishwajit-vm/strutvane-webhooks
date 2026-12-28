@@ -97,6 +97,35 @@ export function checkUpdate(
 }
 
 /**
+ * A rotation request, validated (RFC-0035 §5.3).
+ *
+ * @example
+ * const options: RotateRequest = { keepPrevious: false }
+ */
+export interface RotateRequest {
+  readonly keepPrevious?: boolean
+}
+
+const ROTATE_MEMBERS = ['keepPrevious'] as const
+
+/**
+ * Validate a rotate body: `{}` or `{ "keepPrevious": <boolean> }`, nothing else (an unknown
+ * member is an `unknown_key` issue).
+ *
+ * @throws WebhooksError `webhooks_validation_failed` with every issue
+ * @example
+ * checkRotate({ keepPrevious: false }) // { keepPrevious: false }
+ */
+export function checkRotate(body: Readonly<Record<string, unknown>>): RotateRequest {
+  const issues = unknownMembers(body, ROTATE_MEMBERS)
+  const keep = body['keepPrevious']
+  if (keep !== undefined && typeof keep !== 'boolean')
+    issues.push(issue(['keepPrevious'], 'invalid_type', {}, 'keepPrevious'))
+  if (issues.length > 0) throw invalid(issues)
+  return typeof keep === 'boolean' ? { keepPrevious: keep } : {}
+}
+
+/**
  * An issue for every member not in `allowed` (at most 20, names clipped to 64 characters).
  *
  * @example

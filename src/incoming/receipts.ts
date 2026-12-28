@@ -9,8 +9,8 @@
  * @module
  */
 import { type SqlFragment, sql } from '@strutvane/framework/database'
-import { isUniqueViolation } from '../errors.ts'
-import { RECEIPTS_TABLE } from '../names.ts'
+import { isUniqueViolationOn } from '../errors.ts'
+import { RECEIPT_INDEX, RECEIPTS_TABLE } from '../names.ts'
 import { hasTable, rowModel, runStatement } from '../orm.ts'
 
 /**
@@ -99,7 +99,7 @@ export class DatabaseReceiptStore implements ReceiptStore {
       )
       return true
     } catch (error) {
-      if (!isUniqueViolation(error)) throw error
+      if (!isUniqueViolationOn(error, RECEIPT_INDEX)) throw error
     }
     // Recorded before: take it over only if it expired (atomically, so one caller wins).
     const result = await runStatement(

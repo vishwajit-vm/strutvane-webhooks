@@ -7,7 +7,15 @@
  *
  * @module
  */
-import { COLUMN_NAME } from '../names.ts'
+import {
+  ATTEMPT_NUMBER_INDEX,
+  COLUMN_NAME,
+  DELIVERY_MESSAGE_INDEX,
+  ENDPOINT_SLOT_INDEX,
+  ENDPOINT_UUID_INDEX,
+  RECEIPT_INDEX,
+  TENANT_KEY_INDEX,
+} from '../names.ts'
 
 /** Where the installer writes the config file, relative to the app root. */
 export const CONFIG_PATH = 'config/webhooks.ts'
@@ -79,8 +87,13 @@ export default defineConfig(() => ({
   endpoints: {
     /** The most endpoints one team may register. */
     maxPerTenant: 25,
-    /** Failed attempts in a row before an endpoint is disabled. */
+    /**
+     * An endpoint is disabled after this many failed attempts in a row, once at least
+     * disableAfterHours (1 to 720) have also passed since its last success (or since it was
+     * registered), so a short outage at a busy endpoint never disables it.
+     */
     disableAfterFailures: 30,
+    disableAfterHours: 24,
     /**
      * Allow http: endpoints (local development only: payloads cross the network unencrypted,
      * and the app logs a warning at boot outside the local environment).
@@ -98,7 +111,11 @@ export default defineConfig(() => ({
      */
     allow: [],
   },
-  /** Hours a rotated-out secret is still sent next to the new one. */
+  /**
+   * Hours a rotated-out secret is still sent next to the new one (POST …/rotate with
+   * { "keepPrevious": false } revokes it at once). Secrets are encrypted with APP_KEY: after
+   * rotating the key (the old one kept in APP_PREVIOUS_KEYS), run node strut webhooks:reseal.
+   */
   secrets: { overlapHours: 24 },
   /** Days finished deliveries are kept (webhooks:prune). */
   retentionDays: 30,
@@ -190,23 +207,27 @@ export function migrationSource(tenancy: boolean, column = 'tenant_id'): string 
 
 // Webhooks (@strutvane/webhooks). Times are epoch milliseconds. { internal: true }: no API resource
 // and no admin screen of their own (the package serves its own).
-// - webhook_endpoints: secret and previous_secret are encrypted with the app key (never shown
-//   again after creation); an endpoint is enabled while disabled_reason is null. slot (1 to
-//   endpoints.maxPerTenant, unique per tenant) makes the endpoint cap hold under concurrent creates.
+// - webhook_endpoints: uuid is the endpoint's public id (UUIDv7); secret and previous_secret are
+//   encrypted with the app key, bound to that uuid (never shown again after creation); an endpoint
+//   is enabled while disabled_reason is null. slot (1 to endpoints.maxPerTenant, unique per
+//   tenant) makes the endpoint cap hold under concurrent creates.
 // - webhook_deliveries: one row per message and endpoint; payload is the exact body signed.
-//   deferred_at is set while a delivery waits for its team's in-flight cap.
+//   deferred_at is set while a delivery waits for its team's in-flight cap; series_start is the
+//   attempt count when the current series began (a manual retry starts a new one).
 //   (registered_at, changed_at and queued_at: created_at/updated_at are the framework's own.)
 // - webhook_attempts: one row per HTTP attempt (no response body is stored).
 // - webhook_receipts: message ids of accepted incoming webhooks (replay protection).
-// - webhook_tenants: the tenants that registered an endpoint (the retry and prune commands visit
-//   each; only ids, no data).
+// - webhook_tenants: the tenants that registered an endpoint (prune visits each; retry only those
+//   whose next_due_at has come; only ids and times, no data).
+// The unique indexes have fixed names: the package recognises a race on each one by its name.
 export default migration({
   up(schema) {
     schema.create(
       'webhook_endpoints',
       (t) => {
         t.id()
-${tenant}        t.string('url', 2048)
+${tenant}        t.string('uuid', 36)
+        t.string('url', 2048)
         t.string('description', 255)
         t.text('events')
         t.text('secret')
@@ -219,7 +240,8 @@ ${tenant}        t.string('url', 2048)
         t.bigInteger('registered_at')
         t.bigInteger('changed_at')
         t.integer('slot')
-        t.unique([${lead}'slot'])
+        t.unique([${lead}'uuid'], '${ENDPOINT_UUID_INDEX.name}')
+        t.unique([${lead}'slot'], '${ENDPOINT_SLOT_INDEX.name}')
         t.index([${lead}'disabled_reason'])
       },
       { internal: true },
@@ -234,6 +256,7 @@ ${tenant}        t.bigInteger('endpoint_id')
         t.text('payload')
         t.string('status', 16)
         t.integer('attempts')
+        t.integer('series_start')
         t.bigInteger('next_attempt_at').nullable()
         t.bigInteger('claimed_until').nullable()
         t.bigInteger('deferred_at').nullable()
@@ -241,9 +264,11 @@ ${tenant}        t.bigInteger('endpoint_id')
         t.string('last_error', 32).nullable()
         t.bigInteger('queued_at')
         t.bigInteger('finished_at').nullable()
-        t.unique([${lead}'endpoint_id', 'message_id'])
+        t.unique([${lead}'endpoint_id', 'message_id'], '${DELIVERY_MESSAGE_INDEX.name}')
         t.index([${lead}'status', 'next_attempt_at'])
         t.index([${lead}'endpoint_id'])
+        t.index([${lead}'status', 'claimed_until'])
+        t.index([${lead}'endpoint_id', 'id'])
       },
       { internal: true },
     )
@@ -258,7 +283,7 @@ ${tenant}        t.bigInteger('delivery_id')
         t.integer('status_code').nullable()
         t.string('outcome', 16)
         t.string('error', 32).nullable()
-        t.unique([${lead}'delivery_id', 'attempt'])
+        t.unique([${lead}'delivery_id', 'attempt'], '${ATTEMPT_NUMBER_INDEX.name}')
       },
       { internal: true },
     )
@@ -269,7 +294,7 @@ ${tenant}        t.bigInteger('delivery_id')
         t.string('source', 64)
         t.string('message_id', 128)
         t.bigInteger('expires_at')
-        t.unique(['source', 'message_id'])
+        t.unique(['source', 'message_id'], '${RECEIPT_INDEX.name}')
         t.index(['expires_at'])
       },
       { internal: true, global: true },
@@ -280,7 +305,9 @@ ${tenant}        t.bigInteger('delivery_id')
         t.id()
         t.string('tenant_key', 64)
         t.bigInteger('registered_at')
-        t.unique(['tenant_key'])
+        t.bigInteger('next_due_at').nullable()
+        t.unique(['tenant_key'], '${TENANT_KEY_INDEX.name}')
+        t.index(['next_due_at'])
       },
       { internal: true, global: true },
     )

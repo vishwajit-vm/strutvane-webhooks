@@ -25,6 +25,35 @@ Branch: `feat/webhooks-0.1` (from `origin/main`, which held only README and LICE
 - **Deviations / notes:** the app's own host is refused by name (and by literal address), not by resolving `APP_URL` on each attempt (a shared CDN address would refuse unrelated receivers). An app-bound client keeps its own resolver: the extra address is then checked in URLs only, and a late answer from that resolver could still connect after the attempt was recorded as `timeout` (documented in README). Save-time issue codes for scheme / internal names stay `insecure_url` / `internal_host` (item 8 renames them).
 - **How to verify:** `npx vitest run test/client.test.ts test/ssrf.test.ts`, then the full gate.
 
+## RFC-0035 §18 items 2–4 (on `feat/webhooks-0.1`)
+
+### Item 2: per-event permissions (§3 `permission`, §8 `event_not_permitted`)
+- **Done:** catalogue key `permission` (`src/settings.ts`: `a.b` names, never `*`, ≤ 128 chars). `WebhookService.notPermitted(actor, events)` / `catalogue(actor)` ask `PermissionProvider.can(actor, permission)` through `PermissionProviderToken` (resolved per call in `src/provider.ts`), memoised per permission per request; no provider, a refusal or a throw all deny (a throw logs a warning). `src/http/handlers.ts`: create checks every event after the policy's `create` (403 first, then 422), PATCH checks only the events it adds; `GET /events` is filtered. Issue `event_not_permitted` in `src/errors.ts`. The policy stub calls `create` a tenant-wide data-export power and recommends `permission`; README "Who may manage endpoints".
+- **Tests:** `test/permissions.test.ts` (filtered catalogue, create and PATCH refusals with issue paths, no provider, a throwing provider, 403 before 422, settings validation).
+
+### Item 3: bridge semantics (§3)
+- **Done:**
+  - at-most-once wording for bus events (README, `src/service.ts` and `src/provider.ts` TSDoc, config stub); `send()` inside the app's transaction is the guaranteed path (README example uses the framework's `transaction()`).
+  - Message ids (`src/names.ts` `messageIdFor`): `msg_` + hex for a canonical UUID only, else `msg_` + the first 32 hex digits of SHA-256. Bridged events use `idempotencyKey`, falling back to `id`.
+  - `send(event, payload, { idempotencyKey?, tenantId?, occurredAt? })`: a fresh UUIDv7 id without a key; `tenantId` (ignored without tenancy) switches with `runWithTenant` only outside a tenant and outside a transaction, else `webhooks_tenant_required`.
+  - Tenant rule: catalogue key `tenant: 'event' | 'context'` (default `'event'`); a mismatch warns (event name only) and skips; no tenant in a tenancy app skips at debug level; a malformed `tenantId` warns and skips; a switch inside an open transaction warns and skips.
+  - Model events (`src/payload.ts`): `{ id: key }` without `fields`; with `fields`, the picked record plus `changed` filtered to `fields` plus `soft`.
+  - Per-process subscription cache (`#subscribes`: 30 s TTL, at most 10,000 tenants, cleared by this process's endpoint writes and auto-disable; a generation counter stops a lookup that raced a write from re-caching stale data). Used by the bridge only, never by `send()`.
+  - The listener logs a warning over 50 ms and catches its errors (name and code only).
+- **Tests:** `test/bridge.test.ts` (ids from keys, UUIDv7 ids, `tenantId` switch and refusals, rollback with `transaction()`, the tenant rule in both modes, real ORM create/update/delete events, the cache with a write from "another process", the budget warning, a caught listener error); `test/units.test.ts` (non-UUID 32-hex keys are hashed, `isTenantId`, `changed`/`soft`, payload type checks); `test/tenancy.test.ts` (bus events need `tenantId`).
+
+### Item 4: dispatch (§6.1 step 2, §6.6 "At creation", §10)
+- **Done:** `#enqueue` counts the tenant's in-flight (live claims plus due, non-deferred pending rows; `store.inFlight`) inside the insert transaction and dispatches jobs only for the free capacity; the rest are inserted with `deferred_at` set and `next_attempt_at` 60–120 s ahead, and handed on by `takeDeferred` / `#handOff` as attempts finish (the sweep stays the backstop). `SendResult.deferred` reports them. Applies only when the job queue holds delays (on `sync` or with no queue, sends are inline and sequential and the claim-time cap governs). Default `delivery.queue` is `'webhooks'` (`DEFAULT_QUEUE`). Jobs are `defineJob<DeliveryJobData>` with payload `{ deliveryId }` or `{ deliveryId, tenantId }`; `runDeliveryJob` validates it, refuses a payload tenant that differs from the one the queue restored, and runs the delivery inside `runWithTenant`.
+- **Tests:** `test/limits.test.ts` (a 30-event burst with the recording `queuedService`: queue never above the cap, the rest deferred, drained oldest first by hand-off; queued jobs meeting a full cap; the sweep queues at most a cap); `test/dispatch.test.ts` (the framework queue manager over a recording `MemoryQueueDriver`: queue name `webhooks`, ids-only payloads with no URL/body/secret, delivery inside the job's tenant on SQLite and PGlite with RLS, a 12-event burst; `runDeliveryJob` edge cases). The test helper gained a `config` option for other config files.
+
+### Deviations from the RFC (items 2–4)
+- The creation cap counts due pending rows as in flight so back-to-back bursts don't stack jobs; like the claim-time cap it is exact on SQLite and approximate under concurrent writers on PostgreSQL/MySQL.
+- `send()` also accepts `occurredAt` (used by the bridge for the event's timestamp).
+- `changed` and `soft` are reserved names in model-event data (a model column called `changed` or `soft` is overwritten by the metadata when listed in `fields`).
+
+### How to verify (items 2–4)
+- `npx vitest run test/permissions.test.ts test/bridge.test.ts test/dispatch.test.ts test/limits.test.ts test/tenancy.test.ts test/units.test.ts`, then the full gate.
+
 ## Next
 - Gate 3× on the final commit (lane c); PR #1 held until RFC-0035 is accepted.
 - Later (not blocking 0.1): a per-endpoint in-flight cap; MySQL and PostgreSQL integration tests for concurrent claims and endpoint creates (CI runs SQLite and PGlite only, which serialize writes).
@@ -41,13 +70,15 @@ Branch: `feat/webhooks-0.1` (from `origin/main`, which held only README and LICE
 8. No typed model for internal tables (an untyped cast in `orm.ts`).
 9. The sync queue ignores delays (retries wait for `webhooks:retry`).
 10. The HttpClient can't report the status when a response exceeds `maxBytes` (a big 2xx counts as a retryable failure).
-11. `bus.emit` does not copy the context tenant onto the event (the package falls back to `currentTenant()`).
+11. `bus.emit` does not copy the context tenant onto the event (the package delivers only events with `tenantId`, unless the catalogue entry says `tenant: 'context'`).
 12. `created_at`/`updated_at` are managed by the ORM and can't be set with `forceCreate` (the tables use their own time columns, from the injected clock).
 13. The HttpClient deadline does not cover DNS resolution, and its default resolver (`dns.lookup`) runs on the libuv threadpool (the package passes its own c-ares resolver and races the deadline).
 14. No outbox (bridged events are at-most-once).
 15. No port allow-list option in the HttpClient (the package checks ports itself, `checkTarget`).
 16. The framework's refused set lacks Azure's host agent address 168.63.129.16 (the package adds it, `src/address.ts`); the address classifier is not exported either, so embedded-IPv6 extraction for that address is the package's own.
 17. The client pins the first checked address with no fallback to the other family (the package's resolver lists IPv4 first).
+18. Model events have a payload type (`ModelEventPayload`) but no marker or runtime guard, so the package tells them from custom payloads by shape (`isModelPayload`).
+19. No supported way to ask the queue how many jobs of a kind a tenant has waiting, so the creation cap counts the package's own rows (in-flight claims and due pending deliveries) instead.
 
 ## How to verify
 - `npm ci` then `npm run ci` (3× green before any PR).

@@ -12,7 +12,7 @@
  */
 import { createHash } from 'node:crypto'
 import { EventBusToken } from '@strutvane/framework/core'
-import { Model, runWithoutTenant, sql, unsafeRaw } from '@strutvane/framework/database'
+import { Model, runWithoutTenant, sql, transaction, unsafeRaw } from '@strutvane/framework/database'
 import { describe, expect, it } from 'vitest'
 import type { WebhookBus } from '../src/service.ts'
 import { endpoint, TENANT_A, TENANT_B, type WebhooksApp, webhooksApp } from './helpers/app.ts'
@@ -122,7 +122,7 @@ describe('send() and tenants', () => {
     await expect(
       fx.inApp(
         () =>
-          fx.connection.transaction(async () => {
+          transaction(async () => {
             await fx.service().send('invoice.paid', { id: 1 })
             throw new Error('the change failed')
           }),
@@ -132,10 +132,7 @@ describe('send() and tenants', () => {
     expect(await deliveries(fx, TENANT_A)).toHaveLength(0)
     expect(fx.http.recorded()).toHaveLength(0)
     // Committed: the job goes out after the commit.
-    await fx.inApp(
-      () => fx.connection.transaction(() => fx.service().send('invoice.paid', { id: 2 })),
-      TENANT_A,
-    )
+    await fx.inApp(() => transaction(() => fx.service().send('invoice.paid', { id: 2 })), TENANT_A)
     expect(fx.http.recorded()).toHaveLength(1)
   })
 })

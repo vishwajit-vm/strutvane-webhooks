@@ -45,21 +45,37 @@ export default defineConfig(() => ({
 }))
 ```
 
-Any listed event emitted on the event bus (including model events such as `post.created`) is sent to the subscribed endpoints of the team it was emitted in. A model event sends only the listed fields (or only the id). You can also send directly:
+**Guaranteed delivery: call `send()` inside the transaction that makes the change.** The deliveries are rows written in that transaction, so they commit (and their jobs go out) with your change, or roll back with it:
 
 ```ts
+import { transaction } from '@strutvane/framework/database'
 import { webhooks } from '@strutvane/webhooks'
 
-await webhooks().send('invoice.paid', { id: invoice.id, total: invoice.total })
+await transaction(async () => {
+  await invoice.save()
+  await webhooks().send(
+    'invoice.paid',
+    { id: invoice.id, total: invoice.total },
+    { idempotencyKey: `invoice-paid:${invoice.id}` },
+  )
+})
 ```
 
-Sending is idempotent per event id: the same domain event never creates two deliveries.
+- `idempotencyKey` makes a retry of your code safe: the same key never creates two deliveries per endpoint. The message id (`webhook-id`) comes from it: `msg_` plus its hex when it is a UUID, otherwise `msg_` plus the first 32 hex digits of its SHA-256. Without a key every call gets a fresh UUIDv7 id.
+- With tenancy, `send()` runs in the current team. Outside one (a job, a command), pass `{ tenantId }`; without it, or with a malformed id, or one that differs from the current team, it throws `webhooks_tenant_required`. Switching teams is refused while a transaction is open, because the transaction's connection keeps the team it began with.
 
-Each team may have at most `delivery.maxInFlightPerTenant` attempts in flight (default 10 with tenancy; no limit without, unless you set one). Further deliveries are deferred, never dropped: each finished attempt hands its slot to the team's oldest waiting delivery, and `webhooks:retry` is the backstop. So one team's slow receivers can't hold every worker, and a big backlog doesn't flood the queue. The cap is exact on SQLite and close on PostgreSQL and MySQL (a burst of simultaneous claims can pass it by a few). There is no per-endpoint cap yet: inside one team, one slow endpoint can use the team's whole budget.
+**Events from the event bus are sent too, but at most once.** Any listed event emitted on the event bus (including model events such as `post.created`) is sent to the subscribed endpoints without code of yours, after the emit. If the process stops between the change and the listener (a crash, a deploy), that event is not sent: the framework has no outbox yet. Use `send()` where a lost webhook matters.
+
+- The message id comes from the event's `idempotencyKey`, or its `id` when it has none, so an emitter that retries with the same key creates no second delivery.
+- **Which team:** an event is delivered only to the team its `tenantId` names. Emit with `{ tenantId }`, or set `tenant: 'context'` on the catalogue entry to also accept the team the emitting code runs in. When `tenantId` and the current team differ, the event is not sent and a warning is logged (event name only); with tenancy on, an event with no team is not sent (logged at debug level). Model events carry their team.
+- **What a model event sends:** only the record's `id` unless you list `fields`. With `fields`, the record's listed columns, plus `changed` (the listed columns among those that changed, on updates) and `soft` (on deletes). The names `changed` and `soft` are reserved in model-event data.
+- **Cost:** each process remembers, per team, which events have a subscribed endpoint for up to 30 seconds (cleared when that process creates, changes or deletes an endpoint), so a team without subscriptions costs no query per event. A subscription made by another process can take up to 30 seconds to receive bus events. A listener that takes over 50 ms logs a warning; listener errors are caught and logged with their name and code only, never thrown at the emitter.
+
+Each team may have at most `delivery.maxInFlightPerTenant` attempts in flight (default 10 with tenancy; no limit without, unless you set one). A send queues jobs only for the team's free slots; the other deliveries are stored deferred, never dropped, so a burst of 10,000 events puts at most a cap's worth of jobs on the queue. Each finished attempt hands its slot to the team's oldest waiting delivery, and `webhooks:retry` is the backstop (it queues at most a cap's worth per team and run). So one team's slow receivers can't hold every worker, and a big backlog doesn't flood the queue. The cap is exact on SQLite and close on PostgreSQL and MySQL (a burst of simultaneous claims can pass it by a few). There is no per-endpoint cap yet: inside one team, one slow endpoint can use the team's whole budget.
 
 The endpoint cap (`endpoints.maxPerTenant`) holds even when endpoints are created at the same moment: each endpoint takes a numbered slot under a unique index. If you lower the cap, endpoints a team already has above it are kept.
 
-Use a real queue connection in production. With `sync`, each delivery runs inside the request that emitted the event (holding it for up to `timeoutMs` per endpoint), and retries wait for `webhooks:retry`.
+Use a real queue connection in production. Delivery jobs go to their own queue, `webhooks` (`delivery.queue`, optionally `delivery.connection`), so run a worker for it: `node strut queue:work --queue=webhooks`. A job holds only `{ deliveryId, tenantId }`: the body, URL and secret stay in the database, and the worker sends inside that team. With `sync`, each delivery runs inside the request that emitted the event (holding it for up to `timeoutMs` per endpoint), and retries wait for `webhooks:retry`.
 
 ## SSRF protection
 
@@ -101,6 +117,16 @@ Two checks, both deny by default:
 
 1. The `WebhookEndpoint` policy (`app/policies/webhook-endpoint.policy.ts`): `viewAny` (sees endpoints with full URLs and every payload sent), `create` (sees the draft URL and events; also asked when an update changes them), `update` (also rotate, ping, retry) and `delete`. A ping is allowed once a minute per endpoint.
 2. For the screens, the `webhooks.manage` permission (the framework refuses tenant screens without a permission).
+
+`create` is a tenant-wide data-export power: a subscription sends the listed fields of every such event in the team, for as long as the endpoint exists, even after its creator loses access. For events whose data not every member may read, name a permission in the catalogue:
+
+```ts
+events: {
+  'payroll.run': { description: 'Payroll ran', fields: ['id', 'total'], permission: 'payroll.view' },
+},
+```
+
+Subscribing an endpoint to that event (on create, or a change that adds it) then also needs `PermissionProvider.can(actor, 'payroll.view')` (the framework's `PermissionProviderToken`, bound by `@strutvane/auth` or your app); otherwise the request fails with `422` and the issue `event_not_permitted` on that event. Events an endpoint already has are not checked again on later changes. `GET /api/_webhooks/events` lists only the events the caller may subscribe to. Without a `PermissionProvider`, nobody can subscribe to an event that names a permission, and a provider that throws counts as a refusal.
 
 ## Receiving
 

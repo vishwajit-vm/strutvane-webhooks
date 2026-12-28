@@ -17,6 +17,7 @@ import {
   SOURCE_NAME,
 } from './names.ts'
 import { isSecret } from './signature.ts'
+import { defaultPorts } from './url.ts'
 
 /** The config key (`config/webhooks.ts`). */
 export const CONFIG_KEY = 'webhooks'
@@ -88,9 +89,21 @@ export interface WebhooksSettings {
   readonly endpoints: {
     readonly maxPerTenant: number
     readonly disableAfterFailures: number
+    /** `http:` endpoints allowed (development; a boot warning outside `local`). */
     readonly allowHttp: boolean
     readonly allowIpLiterals: boolean
     readonly allow: readonly string[]
+    /**
+     * The only ports deliveries connect to: checked when a URL is saved and before every attempt
+     * (default `[443]`, plus 80 with `allowHttp`).
+     */
+    readonly ports: readonly number[]
+    /**
+     * The host of the app's own `APP_URL` (lower case, no trailing dot), refused as an endpoint
+     * host unless `allow` lists it. Not a `config/webhooks.ts` key: the provider passes
+     * `app.url` in ({@link SettingsContext}).
+     */
+    readonly appHost: string | undefined
   }
   readonly secrets: { readonly overlapHours: number }
   readonly retentionDays: number
@@ -124,6 +137,7 @@ const ENDPOINT_KEYS = [
   'allowHttp',
   'allowIpLiterals',
   'allow',
+  'ports',
 ] as const
 const INCOMING_KEYS = ['secrets', 'toleranceSeconds', 'maxBytes'] as const
 const FIELD = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
@@ -132,6 +146,20 @@ const ALLOW_ENTRY = /^[A-Za-z0-9*.:/_-]{1,255}$/
 
 /** The default per-tenant cap on attempts in flight with tenancy (`delivery.maxInFlightPerTenant`). */
 export const DEFAULT_MAX_IN_FLIGHT = 10
+
+/** The default `delivery.maxResponseBytes` (1 MiB). */
+export const DEFAULT_MAX_RESPONSE_BYTES = 1_048_576
+
+/**
+ * What the settings need from the app besides `config/webhooks.ts`.
+ *
+ * @example
+ * resolveSettings(config, { appUrl: 'https://app.example.com' })
+ */
+export interface SettingsContext {
+  /** The app's `APP_URL` (`config/app.ts` `url`); its host is refused as an endpoint host. */
+  readonly appUrl?: string | undefined
+}
 
 /** The largest catalogue accepted. */
 export const MAX_EVENTS = 500
@@ -143,13 +171,14 @@ export const MAX_EVENTS = 500
  * @example
  * resolveSettings({ events: { 'invoice.paid': { description: 'An invoice was paid' } } })
  */
-export function resolveSettings(input: unknown): WebhooksSettings {
+export function resolveSettings(input: unknown, context: SettingsContext = {}): WebhooksSettings {
   const raw = input ?? {}
   if (!isPlainObject(raw)) throw configError('(root)', 'an object')
   known(raw, KNOWN_KEYS, '')
   const delivery = section(raw['delivery'], 'delivery', DELIVERY_KEYS)
   const endpoints = section(raw['endpoints'], 'endpoints', ENDPOINT_KEYS)
   const secrets = section(raw['secrets'], 'secrets', ['overlapHours'] as const)
+  const allowHttp = bool(endpoints['allowHttp'], 'endpoints.allowHttp', false)
   return Object.freeze({
     events: events(raw['events']),
     path: path(raw['path']),
@@ -169,8 +198,8 @@ export function resolveSettings(input: unknown): WebhooksSettings {
         delivery['maxResponseBytes'],
         'delivery.maxResponseBytes',
         1024,
-        1_048_576,
-        65_536,
+        4_194_304,
+        DEFAULT_MAX_RESPONSE_BYTES,
       ),
       connection: optionalName(delivery['connection'], 'delivery.connection'),
       queue: optionalName(delivery['queue'], 'delivery.queue') ?? 'default',
@@ -194,9 +223,11 @@ export function resolveSettings(input: unknown): WebhooksSettings {
         1000,
         30,
       ),
-      allowHttp: bool(endpoints['allowHttp'], 'endpoints.allowHttp', false),
+      allowHttp,
       allowIpLiterals: bool(endpoints['allowIpLiterals'], 'endpoints.allowIpLiterals', false),
       allow: allowList(endpoints['allow']),
+      ports: ports(endpoints['ports'], allowHttp),
+      appHost: hostOf(context.appUrl),
     }),
     secrets: Object.freeze({
       overlapHours: int(secrets['overlapHours'], 'secrets.overlapHours', 0, 168, 24),
@@ -330,6 +361,31 @@ function allowList(raw: unknown): readonly string[] {
       'a list of at most 50 CIDR ranges or host names (never "*" alone)',
     )
   return Object.freeze([...(raw as string[])])
+}
+
+function ports(raw: unknown, allowHttp: boolean): readonly number[] {
+  if (raw === undefined) return Object.freeze([...defaultPorts(allowHttp)])
+  if (
+    !Array.isArray(raw) ||
+    raw.length === 0 ||
+    raw.length > 20 ||
+    !raw.every(
+      (value) =>
+        typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65_535,
+    )
+  )
+    throw configError(
+      'endpoints.ports',
+      'a list of 1 to 20 port numbers, each from 1 to 65535, such as [443]',
+    )
+  return Object.freeze([...new Set(raw as number[])])
+}
+
+/** The host of `APP_URL`, as the URL checks compare hosts; `undefined` when unset or unusable. */
+function hostOf(appUrl: string | undefined): string | undefined {
+  if (appUrl === undefined || !URL.canParse(appUrl)) return undefined
+  const host = new URL(appUrl).hostname.toLowerCase().replace(/\.$/, '')
+  return host === '' ? undefined : host
 }
 
 function path(raw: unknown): string {

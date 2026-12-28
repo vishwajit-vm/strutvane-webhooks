@@ -436,6 +436,8 @@ export class WebhookService {
               timeoutMs: settings.delivery.timeoutMs,
               maxResponseBytes: settings.delivery.maxResponseBytes,
               allow: settings.endpoints.allow,
+              ports: settings.endpoints.ports,
+              appHost: settings.endpoints.appHost,
             },
             started,
           )

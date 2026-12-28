@@ -5,14 +5,29 @@
  * the moment of sending, and that can change after the URL is saved (DNS rebinding, a lapsed
  * domain). So every delivery attempt goes through the framework's `HttpClient`, which resolves the
  * name once, refuses private, loopback, link-local and metadata addresses and connects to the
- * address it checked (see `delivery.ts`). The rules here only refuse what is wrong whatever DNS
- * says, and give the person saving the endpoint a clear message instead of a disabled endpoint
- * later: no credentials in the URL, `https:` only, host names rather than IP literals, and no
- * names that only ever mean "this machine" or "this network".
+ * address it checked (see `sender.ts` and `client.ts`). The rules here only refuse what is wrong
+ * whatever DNS says, and give the person saving the endpoint a clear message instead of a disabled
+ * endpoint later (RFC-0035 §8):
+ *
+ * - no credentials and no fragment in the URL, at most 2,048 characters;
+ * - `https:` only (`http:` when `endpoints.allowHttp`);
+ * - the port (explicit, or 443 / 80 by scheme) must be in `endpoints.ports`
+ *   (`url_port_not_allowed`);
+ * - a host name with at least one dot, after removing one trailing dot (`intranet` and
+ *   `intranet.` are refused), and not a name that only ever means "this machine" or "this
+ *   network" (`localhost`, `*.local`, `*.internal`…);
+ * - IP literals only when `endpoints.allowIpLiterals`, and never one of the package's extra
+ *   refused addresses (embedded IPv6 forms included); the framework's ranges are checked on each
+ *   attempt (its classifier is not exported, gap 1);
+ * - not the app's own host (`APP_URL`) unless `endpoints.allow` lists it
+ *   (`url_host_not_allowed`).
+ *
+ * The same host and port rules run again before every attempt (`checkTarget` in `client.ts`).
  *
  * @module
  */
 import type { ValidationIssue } from '@strutvane/framework/contracts'
+import { AddressRules } from './address.ts'
 import { issue } from './errors.ts'
 import { hasControlCharacters } from './names.ts'
 
@@ -38,6 +53,33 @@ const INTERNAL_NAMES = new Set([
 export interface UrlRules {
   readonly allowHttp: boolean
   readonly allowIpLiterals: boolean
+  /** `endpoints.ports`; default `[443]`, plus 80 when `allowHttp`. */
+  readonly ports?: readonly number[]
+  /** `endpoints.allow` (only its host names matter here: they may name the app's own host). */
+  readonly allow?: readonly string[]
+  /** The host of `APP_URL` (lower case, no trailing dot), or `undefined`. */
+  readonly appHost?: string | undefined
+}
+
+/**
+ * The default `endpoints.ports`: 443, plus 80 when `http:` is allowed.
+ *
+ * @example
+ * defaultPorts(false) // [443]
+ */
+export function defaultPorts(allowHttp: boolean): readonly number[] {
+  return allowHttp ? [443, 80] : [443]
+}
+
+/**
+ * The port a URL connects to: its explicit port, else 80 for `http:` and 443 otherwise.
+ *
+ * @example
+ * effectivePort(new URL('https://hooks.example.com/in')) // 443
+ */
+export function effectivePort(url: URL): number {
+  if (url.port !== '') return Number(url.port)
+  return url.protocol === 'http:' ? 80 : 443
 }
 
 /**
@@ -66,10 +108,18 @@ export function urlIssues(
   if (url.username !== '' || url.password !== '')
     issues.push(issue(path, 'url_credentials', {}, 'url'))
   if (value.includes('#')) issues.push(issue(path, 'url_fragment', {}, 'url'))
+  if (!(rules.ports ?? defaultPorts(rules.allowHttp)).includes(effectivePort(url)))
+    issues.push(issue(path, 'url_port_not_allowed', {}, 'url'))
+  // One trailing dot is the DNS root ("example.com." is "example.com"): removed before the
+  // checks, so "intranet." is still a single-label name.
   const host = url.hostname.toLowerCase().replace(/\.$/, '')
+  const addresses = new AddressRules(rules)
   if (isIpLiteral(host)) {
     if (!rules.allowIpLiterals) issues.push(issue(path, 'ip_literal', {}, 'url'))
+    else if (addresses.refusesAddress(host))
+      issues.push(issue(path, 'url_host_not_allowed', {}, 'url'))
   } else if (isInternalName(host)) issues.push(issue(path, 'internal_host', {}, 'url'))
+  else if (addresses.refusesHost(host)) issues.push(issue(path, 'url_host_not_allowed', {}, 'url'))
   return issues
 }
 
@@ -90,6 +140,7 @@ export function isIpLiteral(host: string): boolean {
  *
  * @example
  * isInternalName('api.internal') // true
+ * isInternalName('intranet') // true (a single label: the OS would add a search domain)
  */
 export function isInternalName(host: string): boolean {
   if (INTERNAL_NAMES.has(host) || !host.includes('.')) return true

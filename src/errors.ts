@@ -163,6 +163,10 @@ export const ISSUE_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
   url_fragment: 'The :attribute may not contain a fragment (#…).',
   ip_literal: 'The :attribute must use a host name, not an IP address.',
   internal_host: 'The :attribute points at a local or internal host name.',
+  url_host_not_allowed:
+    'The :attribute points at a host webhooks may not reach (this app, or a cloud host address).',
+  url_port_not_allowed:
+    'The :attribute uses a port webhooks may not reach (allowed ports: endpoints.ports in config/webhooks.ts).',
   unknown_event: 'This event is not in the catalogue.',
   duplicate: 'This value is listed twice.',
   nothing_to_change: 'Give at least one field to change.',

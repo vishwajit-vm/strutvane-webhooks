@@ -24,16 +24,21 @@
  * - **The tables are not migrated, or lack the tenant column in a tenancy app:** every request
  *   answers `503 webhooks_unavailable` (logged); events are not queued (logged).
  * - **No queue:** each delivery is attempted at once in the emitting process; the sweep retries.
+ * - **A bad `endpoints.allow` entry:** the boot fails (the delivery client is built at boot).
+ * - **`endpoints.allowHttp` outside `local`, or `NODE_TLS_REJECT_UNAUTHORIZED=0`:** one boot
+ *   warning each (RFC-0035 §16 Q6): payloads would cross the network unencrypted, or TLS
+ *   certificates would go unchecked for the whole process.
  *
  * @module
  */
 import {
   type Application,
   EncrypterToken,
-  HttpClient,
+  type HttpClient,
   PolicyRegistryToken,
   ServiceProvider,
 } from '@strutvane/framework'
+import type { Logger } from '@strutvane/framework/contracts'
 import {
   ClockToken,
   EventBusToken,
@@ -44,6 +49,7 @@ import {
 } from '@strutvane/framework/core'
 import { currentTenant } from '@strutvane/framework/database'
 import { defineJob, QueueManagerToken } from '@strutvane/framework/queue'
+import { createDeliveryClient } from './client.ts'
 import { webhookCommands } from './commands.ts'
 import { createHandlers, type WebhookHandlers } from './http/handlers.ts'
 import { DatabaseReceiptStore } from './incoming/receipts.ts'
@@ -77,6 +83,7 @@ export class WebhooksServiceProvider extends ServiceProvider {
     const repository = app.configRepository
     const settings = resolveSettings(
       repository.has(CONFIG_KEY) ? repository.get(CONFIG_KEY) : undefined,
+      { appUrl: appUrlOf(app) },
     )
     this.#settings = settings
     app.addMessages(WEBHOOKS_MESSAGES_EN)
@@ -154,6 +161,15 @@ export class WebhooksServiceProvider extends ServiceProvider {
     const container = app.container
     const logger = container.make(LoggerToken).child({ module: 'webhooks' })
     const tenancy = tenancyOn(app)
+    warnAboutTransport(app, settings, logger)
+    // Built now, not on the first delivery: a bad allow-list entry stops the boot.
+    const own = createDeliveryClient({
+      ports: settings.endpoints.ports,
+      allow: settings.endpoints.allow,
+      appHost: settings.endpoints.appHost,
+      timeoutMs: settings.delivery.timeoutMs,
+      maxResponseBytes: settings.delivery.maxResponseBytes,
+    })
     if (!container.has(ReceiptStoreToken))
       container.value(ReceiptStoreToken, new DatabaseReceiptStore())
     const clock = container.make(ClockToken)
@@ -198,8 +214,8 @@ export class WebhooksServiceProvider extends ServiceProvider {
       box: new SecretBox(() => app.make(EncrypterToken)),
       // Never the app's HttpClientToken (its allow list is the app's, not the teams'): see
       // WebhookHttpClientToken.
-      http: () =>
-        container.has(WebhookHttpClientToken) ? app.make(WebhookHttpClientToken) : ownClient(),
+      http: (): HttpClient =>
+        container.has(WebhookHttpClientToken) ? app.make(WebhookHttpClientToken) : own,
       bus: () =>
         container.has(EventBusToken)
           ? (app.make(EventBusToken) as unknown as WebhookBus)
@@ -232,15 +248,30 @@ export class WebhooksServiceProvider extends ServiceProvider {
 
 export default WebhooksServiceProvider
 
-let own: HttpClient | undefined
+/** `config/app.ts` `url` (else `APP_URL`): its host is refused as an endpoint host. */
+function appUrlOf(app: Application): string | undefined {
+  const repository = app.configRepository
+  const url: unknown = repository.has('app.url') ? repository.get('app.url') : app.env('APP_URL')
+  return typeof url === 'string' && url !== '' ? url : undefined
+}
 
 /**
- * The package's own client: the framework's defaults (SSRF guard on, no allow list); each
- * request adds `endpoints.allow` (src/sender.ts).
+ * The boot warnings about how deliveries travel (RFC-0035 §16 Q6). Signatures prove who sent a
+ * payload but don't hide it, so `http:` endpoints belong in local development only; and
+ * `NODE_TLS_REJECT_UNAUTHORIZED=0` turns certificate checks off for every TLS connection of the
+ * process, deliveries included (the package never relaxes TLS itself).
  */
-function ownClient(): HttpClient {
-  own ??= new HttpClient()
-  return own
+function warnAboutTransport(app: Application, settings: WebhooksSettings, logger: Logger): void {
+  const environment = app.environment
+  if (settings.endpoints.allowHttp && environment !== 'local')
+    logger.warn('webhooks: endpoints.allowHttp is on outside the local environment', {
+      environment,
+      hint: 'Set endpoints.allowHttp to false in config/webhooks.ts: http endpoints send payloads unencrypted.',
+    })
+  if (app.env('NODE_TLS_REJECT_UNAUTHORIZED') === '0')
+    logger.warn('webhooks: NODE_TLS_REJECT_UNAUTHORIZED=0 turns off TLS certificate checks', {
+      hint: 'Remove NODE_TLS_REJECT_UNAUTHORIZED from the environment: deliveries could be intercepted.',
+    })
 }
 
 /** Does `config/tenancy.ts` say `enabled: true`? */

@@ -50,6 +50,8 @@ export default defineConfig(() => ({
     maxAttempts: 10,
     /** The largest body sent, in bytes. */
     maxPayloadBytes: 65_536,
+    /** The most of a receiver's response read (then thrown away), in bytes (1 KiB to 4 MiB). */
+    maxResponseBytes: 1_048_576,
     /**
      * Attempts one team may have in flight at once (0: no limit; default 10 with tenancy, no
      * limit without). Over it, deliveries wait instead of holding more queue workers, so a
@@ -63,6 +65,16 @@ export default defineConfig(() => ({
     maxPerTenant: 25,
     /** Failed attempts in a row before an endpoint is disabled. */
     disableAfterFailures: 30,
+    /**
+     * Allow http: endpoints (local development only: payloads cross the network unencrypted,
+     * and the app logs a warning at boot outside the local environment).
+     */
+    allowHttp: false,
+    /**
+     * The only ports deliveries connect to (default [443], plus 80 when allowHttp is true).
+     * Checked when an endpoint is saved and again before every attempt.
+     */
+    // ports: [443],
     /**
      * Internal ranges or hosts endpoints may reach despite the SSRF guard (CIDR ranges, host
      * names, *.domain). Empty: only public addresses. Every team's endpoints can reach what is

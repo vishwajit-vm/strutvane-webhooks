@@ -51,11 +51,12 @@ export default defineConfig(() => ({
     /** The largest body sent, in bytes. */
     maxPayloadBytes: 65_536,
     /**
-     * Attempts one team may have in flight at once (0: no limit). Over it, deliveries wait a few
-     * seconds instead of holding more queue workers, so a team's slow receivers can't hold up
-     * everyone else's webhooks.
+     * Attempts one team may have in flight at once (0: no limit; default 10 with tenancy, no
+     * limit without). Over it, deliveries wait instead of holding more queue workers, so a
+     * team's slow receivers can't hold up everyone else's webhooks. Approximate under heavy
+     * concurrency on PostgreSQL (a burst can briefly pass it by a few attempts).
      */
-    maxInFlightPerTenant: 10,
+    // maxInFlightPerTenant: 10,
   },
   endpoints: {
     /** The most endpoints one team may register. */
@@ -160,6 +161,7 @@ export function migrationSource(tenancy: boolean, column = 'tenant_id'): string 
 //   again after creation); an endpoint is enabled while disabled_reason is null. slot (1 to
 //   endpoints.maxPerTenant, unique per tenant) makes the endpoint cap hold under concurrent creates.
 // - webhook_deliveries: one row per message and endpoint; payload is the exact body signed.
+//   deferred_at is set while a delivery waits for its team's in-flight cap.
 //   (registered_at, changed_at and queued_at: created_at/updated_at are the framework's own.)
 // - webhook_attempts: one row per HTTP attempt (no response body is stored).
 // - webhook_receipts: message ids of accepted incoming webhooks (replay protection).
@@ -201,6 +203,7 @@ ${tenant}        t.bigInteger('endpoint_id')
         t.integer('attempts')
         t.bigInteger('next_attempt_at').nullable()
         t.bigInteger('claimed_until').nullable()
+        t.bigInteger('deferred_at').nullable()
         t.integer('last_status').nullable()
         t.string('last_error', 32).nullable()
         t.bigInteger('queued_at')

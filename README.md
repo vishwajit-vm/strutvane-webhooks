@@ -55,7 +55,9 @@ await webhooks().send('invoice.paid', { id: invoice.id, total: invoice.total })
 
 Sending is idempotent per event id: the same domain event never creates two deliveries.
 
-Each team may have at most `delivery.maxInFlightPerTenant` attempts in flight (default 10); further deliveries wait a few seconds and go out when a slot frees, so one team's slow receivers can't hold every worker. The endpoint cap (`endpoints.maxPerTenant`) holds even when endpoints are created at the same moment.
+Each team may have at most `delivery.maxInFlightPerTenant` attempts in flight (default 10 with tenancy; no limit without, unless you set one). Further deliveries are deferred, never dropped: each finished attempt hands its slot to the team's oldest waiting delivery, and `webhooks:retry` is the backstop. So one team's slow receivers can't hold every worker, and a big backlog doesn't flood the queue. The cap is exact on SQLite and close on PostgreSQL and MySQL (a burst of simultaneous claims can pass it by a few). There is no per-endpoint cap yet: inside one team, one slow endpoint can use the team's whole budget.
+
+The endpoint cap (`endpoints.maxPerTenant`) holds even when endpoints are created at the same moment: each endpoint takes a numbered slot under a unique index. If you lower the cap, endpoints a team already has above it are kept.
 
 Use a real queue connection in production. With `sync`, each delivery runs inside the request that emitted the event (holding it for up to `timeoutMs` per endpoint), and retries wait for `webhooks:retry`.
 
@@ -91,7 +93,7 @@ A bad signature or an old timestamp answers `401`, an oversized body `413`. A re
 | `node strut webhooks:retry [--tenant=<uuid>]` | Sends deliveries whose retry is due (scheduled every minute). |
 | `node strut webhooks:prune [--tenant=<uuid>]` | Deletes finished deliveries older than `retentionDays` and expired receipts (daily). |
 
-With tenancy on, both visit every team that has registered an endpoint (the package keeps that list in `webhook_tenants`); `--tenant` limits a run to the named teams.
+With tenancy on, both visit every team that has registered an endpoint (the package keeps that list in `webhook_tenants`), starting at a different team each minute; `--tenant` limits a run to the named teams. A `webhooks:retry` run stops visiting after 45 seconds, and with a real queue it only queues the due deliveries for the workers. Both are scheduled `withoutOverlapping()` and `onOneServer()`. If any team fails, the command exits with `webhooks_runs_failed` (the log names each team); after three failures in a row it stops.
 
 ## Development
 

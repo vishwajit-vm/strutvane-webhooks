@@ -142,8 +142,10 @@ export class WebhooksServiceProvider extends ServiceProvider {
       app.addCommand(command)
     // With tenancy on, both visit every tenant on the package's own list (src/commands.ts).
     app.addSchedule((schedule) => {
-      schedule.command('webhooks:retry').everyMinute()
-      schedule.command('webhooks:prune').daily()
+      // One run at a time, on one server: a slow run (many tenants, the sync queue) must not
+      // pile up behind itself, and several app servers must not sweep the same tenants.
+      schedule.command('webhooks:retry').everyMinute().withoutOverlapping(10).onOneServer()
+      schedule.command('webhooks:prune').daily().withoutOverlapping(60).onOneServer()
     })
   }
 

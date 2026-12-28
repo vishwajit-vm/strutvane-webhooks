@@ -5,6 +5,7 @@
  */
 import { PolicyRegistryToken } from '@strutvane/framework'
 import { EventBusToken } from '@strutvane/framework/core'
+import { Schedule, type ScheduledTask } from '@strutvane/framework/schedule'
 import { describe, expect, it } from 'vitest'
 import { DatabaseReceiptStore } from '../src/incoming/receipts.ts'
 import { DELIVER_JOB } from '../src/names.ts'
@@ -39,26 +40,24 @@ function command(fx: WebhooksApp, name: string): AnyCommand {
 
 const out = { success: () => undefined, info: () => undefined, warn: () => undefined }
 
+/** The provider's schedule, through the framework's real `Schedule` (so its API is checked). */
 function scheduled(fx: WebhooksApp): { name: string; when: string }[] {
-  const entries: { name: string; when: string }[] = []
-  const schedule = {
-    command(name: string) {
-      const entry = { name, when: '' }
-      entries.push(entry)
-      return {
-        everyMinute() {
-          entry.when = 'minute'
-          return this
-        },
-        daily() {
-          entry.when = 'daily'
-          return this
-        },
-      }
-    },
-  }
-  for (const definition of fx.app.schedules) definition(schedule as never, {} as never)
-  return entries
+  const tasks = scheduledTasks(fx)
+  return tasks.map((task) => ({
+    name: task.label.replace(/^node strut /, ''),
+    when:
+      task.expression === '* * * * *'
+        ? 'minute'
+        : task.expression === '0 0 * * *'
+          ? 'daily'
+          : task.expression,
+  }))
+}
+
+function scheduledTasks(fx: WebhooksApp): readonly ScheduledTask[] {
+  const schedule = new Schedule({ basePath: '.' })
+  for (const definition of fx.app.schedules) definition(schedule, {} as never)
+  return schedule.tasks
 }
 
 describe('WebhooksServiceProvider', () => {
@@ -150,6 +149,10 @@ describe('WebhooksServiceProvider', () => {
       { name: 'webhooks:prune', when: 'daily' },
     ])
     expect(fx.logger.messages('warn')).toEqual([])
+    for (const task of scheduledTasks(fx)) {
+      expect(task.oneServer).toBe(true)
+      expect(task.overlapMinutes).toBeGreaterThan(0)
+    }
     // No tenant has endpoints yet: nothing to visit.
     expect((await command(fx, 'webhooks:prune').run({ flags: {}, out })).data).toEqual({
       deliveries: 0,

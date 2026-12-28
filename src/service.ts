@@ -33,7 +33,7 @@ import { buildBody, dataFor } from './payload.ts'
 import { type AttemptVerdict, type DisableReason, nextDelaySeconds } from './retry.ts'
 import type { SecretBox } from './secrets.ts'
 import { sendAttempt } from './sender.ts'
-import type { EventSettings, WebhooksSettings } from './settings.ts'
+import { DEFAULT_MAX_IN_FLIGHT, type EventSettings, type WebhooksSettings } from './settings.ts'
 import { generateSecret } from './signature.ts'
 import type {
   DeliveryStatus,
@@ -53,8 +53,11 @@ export const CLAIM_GRACE_MS = 60_000
 /** How many times a create looks for a free endpoint slot before giving up with a 409. */
 export const SLOT_ROUNDS = 5
 
-/** How long a delivery over the in-flight cap waits, at least (up to twice this, jittered). */
-export const DEFER_SECONDS = 15
+/**
+ * How long a deferred delivery waits for the sweep, at least (up to twice this, jittered), when no
+ * finished attempt hands it a slot first.
+ */
+export const DEFER_SECONDS = 60
 
 /** The shortest time between two pings of one endpoint. */
 export const PING_COOLDOWN_MS = 60_000
@@ -205,6 +208,8 @@ export interface SendResult {
 export interface SweepResult {
   readonly attempted: number
   readonly succeeded: number
+  /** With a queue that holds delayed jobs, due deliveries are queued, not sent by the sweep. */
+  readonly queued?: number
 }
 
 /**
@@ -376,7 +381,7 @@ export class WebhookService {
     this.#ready()
     const { store, settings, now: clock } = this.#o
     const claimedAt = clock()
-    const cap = settings.delivery.maxInFlightPerTenant
+    const cap = this.#cap()
     const attempt = await store.claim(
       id,
       claimedAt,
@@ -399,6 +404,7 @@ export class WebhookService {
         lastError: null,
         finishedAt: clock(),
       })
+      await this.#handOff()
       return undefined
     }
     const secrets = this.#secretsOf(endpoint, claimedAt)
@@ -445,7 +451,38 @@ export class WebhookService {
       error: verdict.kind === 'succeeded' ? undefined : verdict.error,
     })
     await this.#settle(delivery, endpoint, attempt, verdict, result.statusCode, finished)
+    await this.#handOff()
     return verdict
+  }
+
+  /**
+   * The in-flight cap in force: the setting, else {@link DEFAULT_MAX_IN_FLIGHT} with tenancy and
+   * no cap without (one app-wide cap would let one slow endpoint hold every slot).
+   */
+  #cap(): number {
+    return (
+      this.#o.settings.delivery.maxInFlightPerTenant ??
+      (this.#o.tenancy ? DEFAULT_MAX_IN_FLIGHT : 0)
+    )
+  }
+
+  /**
+   * An attempt just freed a slot: queue the tenant's oldest deferred delivery, if one waits. One
+   * job per freed slot, so a backlog drains at the cap's pace without a job per waiting delivery
+   * (the sweep is the backstop when this job is lost). Only with a queue that runs jobs later: on
+   * the sync connection the job would run inside this one.
+   */
+  async #handOff(): Promise<void> {
+    if (this.#cap() === 0 || !this.#o.jobs.delays()) return
+    try {
+      const next = await this.#o.store.takeDeferred(this.#o.now())
+      if (next !== undefined) await this.#o.jobs.now(next)
+    } catch (error) {
+      this.#o.logger.warn(
+        'webhooks: a deferred delivery could not be queued; the sweep sends it',
+        errorFields(error),
+      )
+    }
   }
 
   /**
@@ -454,21 +491,14 @@ export class WebhookService {
    * for other tenants at once.
    */
   async #deferOverCap(id: string, now: number): Promise<void> {
+    // No job is queued here (a job per waiting delivery would flood the shared queue): a finished
+    // attempt hands its slot to the oldest deferred delivery, and the sweep is the backstop.
     const seconds = DEFER_SECONDS + Math.floor((this.#o.random ?? Math.random)() * DEFER_SECONDS)
     if (!(await this.#o.store.defer(id, now, now + seconds * 1000))) return
     this.#o.logger.debug('webhooks: a delivery was deferred (tenant at its in-flight cap)', {
       delivery: id,
       seconds,
     })
-    if (!this.#o.jobs.delays()) return
-    try {
-      await this.#o.jobs.later(id, seconds)
-    } catch (error) {
-      this.#o.logger.warn('webhooks: a retry could not be queued; the sweep sends it', {
-        delivery: id,
-        ...errorFields(error),
-      })
-    }
   }
 
   /** The secrets to sign with: the current one, then the previous one while it overlaps. */
@@ -580,17 +610,38 @@ export class WebhookService {
 
   /**
    * Send what is due in the current tenant (pending and due, or with an expired claim), one at a
-   * time: the `webhooks:retry` command, scheduled every minute.
+   * time: the `webhooks:retry` command, scheduled every minute. With a queue that holds delayed
+   * jobs, the due deliveries are queued instead (`queued`). `deadline` (epoch ms) stops an
+   * inline sweep early; the rest waits for the next run.
    *
    * @example
    * await service.sweep()
    */
-  async sweep(limit: number = SWEEP_LIMIT): Promise<SweepResult> {
+  async sweep(limit: number = SWEEP_LIMIT, deadline?: number): Promise<SweepResult> {
     this.#ready()
-    const due = await this.#o.store.due(this.#o.now(), limit)
+    const { store, jobs, now } = this.#o
+    if (jobs.delays()) {
+      // A real queue: hand the due deliveries to the workers (the sweep stays quick, and one
+      // tenant's slow receivers don't hold the scheduler). Deferred ones are taken at most a
+      // cap's worth per run (normally finished attempts hand them on), so a deferred backlog
+      // isn't re-queued all at once every minute.
+      const due = await store.due(now(), limit, false)
+      for (const delivery of due) await this.#dispatch(delivery.id)
+      let queued = due.length
+      const cap = this.#cap()
+      for (let taken = 0; taken < cap; taken += 1) {
+        const next = await store.takeDeferred(now())
+        if (next === undefined) break
+        await this.#dispatch(next)
+        queued += 1
+      }
+      return { attempted: 0, succeeded: 0, queued }
+    }
+    const due = await store.due(now(), limit)
     let attempted = 0
     let succeeded = 0
     for (const delivery of due) {
+      if (deadline !== undefined && now() >= deadline) break
       const verdict = await this.deliver(delivery.id)
       if (verdict === undefined) continue
       attempted += 1
@@ -641,6 +692,11 @@ export class WebhookService {
     // Each endpoint takes the lowest free slot from 1 to the cap; the unique (tenant, slot) index
     // lets only one of two concurrent creates have a slot, and the loser looks again. So the cap
     // holds under any concurrency, on every engine, without locks.
+    // Listed first, so the retry and prune commands visit this tenant even if the insert's
+    // answer is lost (the row is idempotent and harmless without an endpoint).
+    const tenant = currentTenant()
+    if (this.#o.tenancy && tenant !== undefined && store.tenantListInstalled())
+      await store.rememberTenant(tenant, this.#o.now())
     for (let round = 0; round < SLOT_ROUNDS; round += 1) {
       const used = new Set(await store.usedSlots())
       if (used.size >= cap) throw new WebhooksError('webhooks_limit_reached')
@@ -657,9 +713,6 @@ export class WebhookService {
         now,
       })
       if (endpoint === undefined) continue
-      const tenant = currentTenant()
-      if (this.#o.tenancy && tenant !== undefined && store.tenantListInstalled())
-        await store.rememberTenant(tenant, now)
       return { endpoint: endpointView(endpoint), secret }
     }
     throw new WebhooksError('webhooks_conflict', {

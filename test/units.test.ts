@@ -560,8 +560,11 @@ describe('errors', () => {
 })
 
 describe('delivery.maxInFlightPerTenant', () => {
-  it('defaults to 10, accepts 0 to 1000 and refuses anything else', () => {
-    expect(resolveSettings(undefined).delivery.maxInFlightPerTenant).toBe(10)
+  it('defaults to unset (10 with tenancy, none without), accepts 0 to 1000, refuses the rest', () => {
+    expect(resolveSettings(undefined).delivery.maxInFlightPerTenant).toBeUndefined()
+    expect(
+      resolveSettings({ delivery: { maxInFlightPerTenant: 10 } }).delivery.maxInFlightPerTenant,
+    ).toBe(10)
     expect(
       resolveSettings({ delivery: { maxInFlightPerTenant: 0 } }).delivery.maxInFlightPerTenant,
     ).toBe(0)

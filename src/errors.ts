@@ -35,6 +35,7 @@ export type WebhooksErrorCode =
   | 'webhooks_replayed'
   | 'webhooks_invalid_payload'
   | 'webhooks_unavailable'
+  | 'webhooks_runs_failed'
 
 /** One catalog entry: the HTTP status, the title and how to fix it. */
 export interface WebhooksProblem {
@@ -134,6 +135,11 @@ export const PROBLEMS: Readonly<Record<WebhooksErrorCode, WebhooksProblem>> = Ob
     status: 503,
     title: 'Webhooks are not available',
     hint: 'Run node strut migrate to create the webhook tables; the app log (module webhooks) has the details.',
+  },
+  webhooks_runs_failed: {
+    status: 500,
+    title: 'The command failed for some tenants',
+    hint: 'The app log (module webhooks) names each tenant and its error; the other tenants were handled.',
   },
 })
 
@@ -271,6 +277,34 @@ export function isTenantRequired(error: unknown): boolean {
   if (!(error instanceof Error)) return false
   const code = (error as { readonly code?: unknown }).code
   return error.name === 'TenantRequiredError' || code === 'tenant_required'
+}
+
+const TRANSIENT_CODES = new Set<unknown>([
+  '40001', // PostgreSQL serialization_failure
+  '40P01', // PostgreSQL deadlock_detected
+  'ER_LOCK_DEADLOCK', // MySQL / MariaDB 1213
+  'ER_LOCK_WAIT_TIMEOUT', // MySQL / MariaDB 1205
+  1213,
+  1205,
+  'SQLITE_BUSY',
+])
+
+/**
+ * Did a statement lose a lock race (deadlock, serialization failure, lock wait timeout)? Such a
+ * statement changed nothing and may simply be tried again later. The driver's code is looked for
+ * on the error and on its causes, because the framework wraps driver errors.
+ *
+ * @example
+ * if (isTransientConflict(error)) return undefined // the sweep tries again
+ */
+export function isTransientConflict(error: unknown): boolean {
+  let current: unknown = error
+  for (let depth = 0; depth < 5 && current instanceof Error; depth += 1) {
+    const fields = current as { readonly code?: unknown; readonly errno?: unknown }
+    if (TRANSIENT_CODES.has(fields.code) || TRANSIENT_CODES.has(fields.errno)) return true
+    current = (current as { readonly cause?: unknown }).cause
+  }
+  return false
 }
 
 /**

@@ -40,6 +40,7 @@ export interface RowQuery {
   where(column: string, operator: '<' | '<=' | '>' | '>=' | '=' | '!=', value: unknown): RowQuery
   whereIn(column: string, values: readonly unknown[]): RowQuery
   whereNull(column: string): RowQuery
+  whereNotNull(column: string): RowQuery
   orderBy(column: string, direction: 'asc' | 'desc'): RowQuery
   limit(count: number): RowQuery
   get(): Promise<ModelRow[]>

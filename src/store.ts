@@ -14,7 +14,7 @@
  * @module
  */
 import { type SqlFragment, sql } from '@strutvane/framework/database'
-import { isUniqueViolation } from './errors.ts'
+import { isTransientConflict, isUniqueViolation } from './errors.ts'
 import { ATTEMPTS_TABLE, DELIVERIES_TABLE, ENDPOINTS_TABLE, TENANTS_TABLE } from './names.ts'
 import {
   hasTable,
@@ -205,8 +205,16 @@ export class WebhookStore {
 
   /** The endpoint slots the tenant uses (see {@link insertEndpoint}). */
   async usedSlots(): Promise<number[]> {
-    const rows = await this.#endpoints.query().get()
-    return rows.map((row) => numberValue(row['slot']) ?? 0)
+    // Only the slot column: the rows also hold the sealed secrets.
+    const model = this.#endpoints
+    const tenant = tenantCondition(model, this.#tenant())
+    const result = await runStatement(
+      model,
+      'webhooks: read the used endpoint slots',
+      sql`SELECT ${sql.id('slot')} FROM ${sql.id(ENDPOINTS_TABLE)} WHERE ${tenant.where}1 = 1`,
+      tenant.options,
+    )
+    return result.rows.map((row) => numberValue(row['slot']) ?? 0)
   }
 
   /**
@@ -517,14 +525,14 @@ export class WebhookStore {
    * Deliveries ready to send: pending and due, or claimed by a worker whose claim expired (it
    * crashed or was stopped). Oldest first, at most `limit`.
    */
-  async due(now: number, limit: number): Promise<StoredDelivery[]> {
-    const pending = await this.#deliveries
+  async due(now: number, limit: number, deferred = true): Promise<StoredDelivery[]> {
+    let pendingQuery = this.#deliveries
       .query()
       .where('status', 'pending')
       .where('next_attempt_at', '<=', now)
-      .orderBy('id', 'asc')
-      .limit(limit)
-      .get()
+    // Deferred deliveries are taken one at a time instead (takeDeferred), when asked.
+    if (!deferred) pendingQuery = pendingQuery.whereNull('deferred_at')
+    const pending = await pendingQuery.orderBy('id', 'asc').limit(limit).get()
     const stale = await this.#deliveries
       .query()
       .where('status', 'sending')
@@ -560,13 +568,15 @@ export class WebhookStore {
       maxInFlight > 0
         ? sql` AND (SELECT ${sql.id('n')} FROM (SELECT COUNT(*) AS ${sql.id('n')} FROM ${sql.id(DELIVERIES_TABLE)} WHERE ${tenant.where}${sql.id('status')} = ${'sending'} AND ${sql.id('claimed_until')} >= ${now}) AS ${sql.id('in_flight')}) < ${maxInFlight}`
         : sql``
-    const result = await runStatement(
-      model,
-      'webhooks: claim a delivery',
-      sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${'sending'}, ${sql.id('attempts')} = ${sql.id('attempts')} + 1, ${sql.id('claimed_until')} = ${now + claimMs} WHERE ${tenant.where}${sql.id('id')} = ${key} AND ((${sql.id('status')} = ${'pending'} AND ${sql.id('next_attempt_at')} <= ${now}) OR (${sql.id('status')} = ${'sending'} AND ${sql.id('claimed_until')} < ${now}))${capped}`,
-      tenant.options,
+    const statement = sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${'sending'}, ${sql.id('attempts')} = ${sql.id('attempts')} + 1, ${sql.id('claimed_until')} = ${now + claimMs}, ${sql.id('deferred_at')} = ${null} WHERE ${tenant.where}${sql.id('id')} = ${key} AND ((${sql.id('status')} = ${'pending'} AND ${sql.id('next_attempt_at')} <= ${now}) OR (${sql.id('status')} = ${'sending'} AND ${sql.id('claimed_until')} < ${now}))${capped}`
+    // A lost lock race (MySQL takes shared locks on the counted rows; a deadlock is possible
+    // between two claims of one tenant) changed nothing: try once more, then leave the delivery
+    // due for the next job or sweep.
+    const affected = await retryTransient(
+      () => runStatement(model, 'webhooks: claim a delivery', statement, tenant.options),
+      0,
     )
-    if (result.rowsAffected !== 1) return undefined
+    if (affected !== 1) return undefined
     return (await this.findDelivery(id))?.attempts
   }
 
@@ -580,13 +590,50 @@ export class WebhookStore {
     if (key === undefined) return false
     const model = this.#deliveries
     const tenant = tenantCondition(model, this.#tenant())
-    const result = await runStatement(
-      model,
-      'webhooks: defer a delivery over the in-flight cap',
-      sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${'pending'}, ${sql.id('next_attempt_at')} = ${until}, ${sql.id('claimed_until')} = ${null} WHERE ${tenant.where}${sql.id('id')} = ${key} AND ((${sql.id('status')} = ${'pending'} AND ${sql.id('next_attempt_at')} <= ${now}) OR (${sql.id('status')} = ${'sending'} AND ${sql.id('claimed_until')} < ${now}))`,
-      tenant.options,
+    const statement = sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${'pending'}, ${sql.id('next_attempt_at')} = ${until}, ${sql.id('claimed_until')} = ${null}, ${sql.id('deferred_at')} = COALESCE(${sql.id('deferred_at')}, ${now}) WHERE ${tenant.where}${sql.id('id')} = ${key} AND ((${sql.id('status')} = ${'pending'} AND ${sql.id('next_attempt_at')} <= ${now}) OR (${sql.id('status')} = ${'sending'} AND ${sql.id('claimed_until')} < ${now}))`
+    const affected = await retryTransient(
+      () =>
+        runStatement(
+          model,
+          'webhooks: defer a delivery over the in-flight cap',
+          statement,
+          tenant.options,
+        ),
+      0,
     )
-    return result.rowsAffected === 1
+    return affected === 1
+  }
+
+  /**
+   * Take the tenant's oldest deferred delivery for one job: it becomes due now and loses its
+   * deferred mark, so no other hand-off or sweep takes it again. Its id, or `undefined` when none
+   * waits. Two workers racing for the same row: the loser looks for the next one.
+   */
+  async takeDeferred(now: number): Promise<string | undefined> {
+    const model = this.#deliveries
+    const tenant = tenantCondition(model, this.#tenant())
+    for (let round = 0; round < 3; round += 1) {
+      const oldest = await model
+        .query()
+        .where('status', 'pending')
+        .whereNotNull('deferred_at')
+        .orderBy('id', 'asc')
+        .first()
+      if (oldest === undefined) return undefined
+      const id = String(oldest['id'])
+      const affected = await retryTransient(
+        () =>
+          runStatement(
+            model,
+            'webhooks: hand a freed slot to a deferred delivery',
+            sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('next_attempt_at')} = ${now}, ${sql.id('deferred_at')} = ${null} WHERE ${tenant.where}${sql.id('id')} = ${Number(id)} AND ${sql.id('status')} = ${'pending'} AND ${sql.id('deferred_at')} IS NOT NULL`,
+            tenant.options,
+          ),
+        0,
+      )
+      if (affected === 1) return id
+    }
+    return undefined
   }
 
   /**
@@ -685,6 +732,24 @@ export class WebhookStore {
       return result.rowsAffected
     })
   }
+}
+
+/**
+ * Run a conditional statement; a lost lock race is tried once more, then counts as `fallback`
+ * rows affected (nothing changed, so the caller treats it as "someone else has it").
+ */
+async function retryTransient(
+  run: () => Promise<{ readonly rowsAffected: number }>,
+  fallback: number,
+): Promise<number> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return (await run()).rowsAffected
+    } catch (error) {
+      if (!isTransientConflict(error)) throw error
+    }
+  }
+  return fallback
 }
 
 /** A path or cursor id as a positive integer, or `undefined` (never passed to SQL unchecked). */

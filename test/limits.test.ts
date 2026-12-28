@@ -5,11 +5,28 @@
  * - the per-tenant in-flight cap: a tenant whose receivers hold every claim it may have gets its
  *   extra deliveries deferred (not dropped, no attempt counted), while another tenant's deliveries
  *   go out at once;
+ * - with a queue that holds delayed jobs, a deferred backlog costs no job per waiting delivery:
+ *   each finished attempt hands its slot to the oldest deferred delivery (one job), and the
+ *   sweep queues at most a cap's worth per run;
  * - the endpoint cap holds under concurrent creates (slots with a unique index);
  * - the retry and prune commands visit every tenant with endpoints without `--tenant`.
  */
-import { runWithoutTenant, type SqlFragment, sql, unsafeRaw } from '@strutvane/framework/database'
+
+import { EncrypterToken } from '@strutvane/framework'
+import {
+  currentTenant,
+  runWithoutTenant,
+  type SqlFragment,
+  sql,
+  unsafeRaw,
+} from '@strutvane/framework/database'
 import { describe, expect, it } from 'vitest'
+import { isTransientConflict } from '../src/errors.ts'
+import { SecretBox } from '../src/secrets.ts'
+import { type DeliveryJobs, WebhookService } from '../src/service.ts'
+import { resolveSettings } from '../src/settings.ts'
+import { WebhookStore } from '../src/store.ts'
+import { ReceiptStoreToken } from '../src/tokens.ts'
 import {
   type EngineName,
   endpoint,
@@ -76,8 +93,8 @@ describe.each(ENGINES)(
       )
       expect(third).toMatchObject({ status: 'pending', attempts: 1 })
       const wait = Number(third?.['next_attempt_at']) - fx.clock.now()
-      expect(wait).toBeGreaterThanOrEqual(15_000)
-      expect(wait).toBeLessThanOrEqual(30_000)
+      expect(wait).toBeGreaterThanOrEqual(60_000)
+      expect(wait).toBeLessThanOrEqual(120_000)
       expect(fx.logger.messages('debug')).toContain(
         'webhooks: a delivery was deferred (tenant at its in-flight cap)',
       )
@@ -98,7 +115,7 @@ describe.each(ENGINES)(
         sql`UPDATE webhook_deliveries SET status = ${'failed'}, claimed_until = ${null} WHERE id IN (1, 2)`,
         TENANT_A,
       )
-      fx.clock.advance(31_000)
+      fx.clock.advance(121_000)
       expect(await fx.inApp(() => fx.service().sweep(), TENANT_A)).toEqual({
         attempted: 1,
         succeeded: 1,
@@ -145,9 +162,9 @@ describe('in-flight cap settings', () => {
       succeeded: 0,
     })
 
-    const open = await webhooksApp({
-      settings: { events: { 'invoice.paid': {} }, delivery: { maxInFlightPerTenant: 0 } },
-    })
+    // Without tenancy the default is no cap (one app-wide cap would let one slow endpoint hold
+    // every slot).
+    const open = await webhooksApp({ settings: { events: { 'invoice.paid': {} } } })
     await endpoint(open)
     open.http.fake({ '*': { status: 500 } })
     await open.inApp(() => open.service().send('invoice.paid', { id: 1 }))
@@ -243,3 +260,165 @@ describe.each(ENGINES)(
     })
   },
 )
+
+/** A service like the provider's, over a recording queue that holds delayed jobs. */
+function queuedService(fx: WebhooksApp, cap: number): { service: WebhookService; queue: string[] } {
+  const queue: string[] = []
+  const jobs: DeliveryJobs = {
+    async now(id) {
+      queue.push(id)
+    },
+    async later(id) {
+      queue.push(id)
+    },
+    delays: () => true,
+  }
+  const service = new WebhookService({
+    settings: resolveSettings({
+      events: { 'invoice.paid': {} },
+      delivery: { maxInFlightPerTenant: cap },
+    }),
+    store: new WebhookStore({ tenant: () => currentTenant() }),
+    box: new SecretBox(() => fx.app.make(EncrypterToken)),
+    http: () => fx.http,
+    bus: () => undefined,
+    jobs,
+    now: () => fx.clock.now(),
+    ids: () => crypto.randomUUID(),
+    logger: fx.logger,
+    tenancy: true,
+    receipts: () => fx.app.make(ReceiptStoreToken),
+    random: () => 0,
+  })
+  return { service, queue }
+}
+
+describe.each(ENGINES)(
+  'deferred backlog on $engine',
+  { timeout: 180_000 },
+  ({ engine, runtimeRole }) => {
+    it('costs no job per waiting delivery, and drains oldest first one hand-off at a time', async () => {
+      const fx = await webhooksApp({ engine, tenancy: true, runtimeRole })
+      await endpoint(fx, {}, TENANT_A)
+      const { service, queue } = queuedService(fx, 2)
+      const backlog = 30
+      fx.http.fake({ '*': { status: 200 } })
+      for (let i = 0; i < backlog; i++)
+        await fx.inApp(() => service.send('invoice.paid', { id: i }), TENANT_A)
+      expect(queue).toHaveLength(backlog) // one job per new delivery, as always
+      // A's receivers hold both slots (two attempts in flight elsewhere).
+      await exec(
+        fx,
+        sql`UPDATE webhook_deliveries SET status = ${'sending'}, claimed_until = ${fx.clock.now() + HOUR} WHERE id IN (1, 2)`,
+        TENANT_A,
+      )
+      // The workers run every queued job: each is over the cap and deferred, and none queues more.
+      const first = queue.splice(0)
+      for (const id of first) await fx.inApp(() => service.deliver(id), TENANT_A)
+      expect(queue).toEqual([])
+      expect(fx.http.recorded()).toHaveLength(0)
+      // The slots free up (those attempts end); the sweep, the backstop, queues at most the cap.
+      await exec(
+        fx,
+        sql`UPDATE webhook_deliveries SET status = ${'succeeded'}, claimed_until = ${null} WHERE id IN (1, 2)`,
+        TENANT_A,
+      )
+      fx.clock.advance(2 * 60_000 + 1)
+      expect(await fx.inApp(() => service.sweep(), TENANT_A)).toEqual({
+        attempted: 0,
+        succeeded: 0,
+        queued: 2,
+      })
+      // From here each finished attempt hands its slot on: the backlog drains through the queue
+      // without the sweep, one job per attempt, oldest first.
+      let jobs = 0
+      while (queue.length > 0) {
+        const id = queue.shift() ?? ''
+        jobs += 1
+        await fx.inApp(() => service.deliver(id), TENANT_A)
+      }
+      expect(jobs).toBeLessThanOrEqual(backlog) // 28 waiting: 2 from the sweep + one per hand-off
+      const rows = await fx.rows('webhook_deliveries', TENANT_A)
+      expect(rows.filter((r) => r['status'] === 'succeeded')).toHaveLength(backlog)
+      expect(rows.every((r) => r['deferred_at'] === null)).toBe(true)
+      const sentIds = fx.http
+        .recorded()
+        .map((request) => Number(JSON.parse(String(request.body))['data']['id']))
+      expect(sentIds).toEqual([...sentIds].sort((a, b) => a - b))
+    })
+  },
+)
+
+describe('lost lock races', () => {
+  it('recognises deadlocks and serialization failures on the error or its causes', () => {
+    const wrapped = new Error('statement failed', {
+      cause: Object.assign(new Error('Deadlock found'), { code: 'ER_LOCK_DEADLOCK' }),
+    })
+    expect(isTransientConflict(wrapped)).toBe(true)
+    expect(isTransientConflict(Object.assign(new Error('x'), { code: '40P01' }))).toBe(true)
+    expect(isTransientConflict(Object.assign(new Error('x'), { errno: 1213 }))).toBe(true)
+    expect(isTransientConflict(Object.assign(new Error('x'), { code: '23505' }))).toBe(false)
+    expect(isTransientConflict('40001')).toBe(false)
+  })
+})
+
+describe('command runs across tenants', () => {
+  const TENANT_C = '0b7f1d2e-3c4a-4b5c-8d6e-7f8091a2b3c4'
+  const TENANT_D = '1c8e2f3a-4d5b-4c6d-9e7f-8091a2b3c4d5'
+
+  it('stop at the time budget; the next run goes on', async () => {
+    const fx = await webhooksApp({ tenancy: true })
+    for (const tenant of [TENANT_A, TENANT_B, TENANT_C]) {
+      await endpoint(fx, {}, tenant)
+      fx.http.fake({ '*': { status: 500 } })
+      await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }), tenant)
+    }
+    fx.clock.advance(HOUR)
+    // Each receiver takes 50 s: after the first tenant the run is past its 45 s budget.
+    fx.http.fake(() => {
+      fx.clock.advance(50_000)
+      return { status: 200 }
+    })
+    expect((await command(fx, 'webhooks:retry').run({ flags: {}, out })).data).toEqual({
+      attempted: 1,
+      succeeded: 1,
+    })
+    expect(fx.logger.messages('warn')).toContain(
+      'webhooks: the run stopped at its time budget; the next run goes on',
+    )
+    // The sweep itself stops at a deadline too.
+    expect(await fx.inApp(() => fx.service().sweep(undefined, fx.clock.now()), TENANT_A)).toEqual({
+      attempted: 0,
+      succeeded: 0,
+    })
+  })
+
+  it('fail the command when tenants fail, and stop after repeated failures', async () => {
+    const fx = await webhooksApp({ tenancy: true })
+    await endpoint(fx, {}, TENANT_A)
+    await endpoint(fx, {}, TENANT_B)
+    for (const tenant of [TENANT_C, TENANT_D])
+      await exec(
+        fx,
+        sql`INSERT INTO webhook_tenants (tenant_key, registered_at) VALUES (${tenant}, ${0})`,
+      )
+    // The deliveries table is gone (a broken database): every tenant's run fails.
+    await exec(fx, sql`ALTER TABLE webhook_deliveries RENAME TO webhook_deliveries_gone`)
+    await expect(command(fx, 'webhooks:retry').run({ flags: {}, out })).rejects.toMatchObject({
+      code: 'webhooks_runs_failed',
+    })
+    expect(fx.logger.messages('error')).toContain(
+      'webhooks: the run stopped after repeated failures',
+    )
+    expect(
+      fx.logger.messages('error').filter((m) => m === 'webhooks: a tenant run failed'),
+    ).toHaveLength(3)
+    await expect(command(fx, 'webhooks:prune').run({ flags: {}, out })).rejects.toMatchObject({
+      code: 'webhooks_runs_failed',
+    })
+    // One named tenant: its own error, as before.
+    await expect(
+      command(fx, 'webhooks:retry').run({ flags: { tenant: TENANT_A }, out }),
+    ).rejects.not.toMatchObject({ code: 'webhooks_runs_failed' })
+  })
+})

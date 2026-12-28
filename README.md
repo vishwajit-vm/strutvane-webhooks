@@ -17,7 +17,7 @@ Signed outgoing webhooks and verified incoming webhooks for [Strutvane](https://
 - **Delivery through the queue.** Retries back off (5 s, 5 min, 30 min, 2 h, 5 h, 10 h, 14 h, 20 h, 24 h, with jitter), honour `Retry-After` on 429/503, stop after `maxAttempts`, and every attempt is logged (status, duration, error code; never the response body).
 - **Endpoints switch themselves off** after `410 Gone`, after too many failures in a row, or when the address turns out to be internal. An event `webhooks.endpoint.disabled` is emitted.
 - **Secret rotation with overlap.** The old secret is still sent next to the new one for `overlapHours` (default 24), so receivers can switch without dropping a message. Secrets are stored encrypted with the app key and shown only once.
-- **SSRF guard.** URLs must be HTTPS, without credentials or IP literals; at every attempt the host is resolved and private, loopback, link-local, metadata and CGNAT addresses are refused (the framework's `HttpClient`, with the address pinned). Redirects are never followed; responses are capped in size and time. Deliveries use the package's own client (`WebhookHttpClientToken`), never the app's `HttpClientToken`, so hosts the app allows for its own integrations stay out of reach of teams' endpoints.
+- **SSRF guard.** URLs must be HTTPS on an allowed port, without credentials or IP literals, with a host name of at least two labels. At every attempt the host is resolved again and private, loopback, link-local, metadata and CGNAT addresses are refused (the framework's `HttpClient`, with the address pinned), plus Azure's host agent address and the app's own host. Redirects are never followed; responses are capped in size and the whole attempt in time. Deliveries use the package's own client (`WebhookHttpClientToken`), never the app's `HttpClientToken`, so hosts the app allows for its own integrations stay out of reach of teams' endpoints. See [SSRF protection](#ssrf-protection).
 - **Incoming verification.** `verifiedWebhook('billing', handler)` checks the signature in constant time, the timestamp tolerance (5 minutes) and the body size, and refuses replays of a message id.
 - **Admin API and screens.** `/api/_webhooks/*` (endpoints, deliveries, events, rotate, ping, retry) and two screens for `@strutvane/ui`.
 
@@ -60,6 +60,40 @@ Each team may have at most `delivery.maxInFlightPerTenant` attempts in flight (d
 The endpoint cap (`endpoints.maxPerTenant`) holds even when endpoints are created at the same moment: each endpoint takes a numbered slot under a unique index. If you lower the cap, endpoints a team already has above it are kept.
 
 Use a real queue connection in production. With `sync`, each delivery runs inside the request that emitted the event (holding it for up to `timeoutMs` per endpoint), and retries wait for `webhooks:retry`.
+
+## SSRF protection
+
+Endpoint URLs come from your teams, so the package treats every delivery as a request to an untrusted address.
+
+**When a URL is saved** (`POST`/`PATCH /endpoints`), it is refused with a validation issue when:
+
+- the scheme is not `https:` (`http:` only with `endpoints.allowHttp`), or the URL has a user name, password or fragment, or is longer than 2,048 characters;
+- the port (explicit, or 443 / 80 by scheme) is not in `endpoints.ports` (`url_port_not_allowed`);
+- the host is a single label (`intranet`; one trailing dot is removed first, so `intranet.` too), or a name that only means this machine or network (`localhost`, `*.localhost`, `*.local`, `*.internal`, `*.home.arpa`);
+- the host is an IP literal, unless `endpoints.allowIpLiterals`; even then Azure's host agent address (`168.63.129.16`, also as an IPv4-mapped, NAT64 or 6to4 IPv6 literal) is refused;
+- the host is your app's own (the host of `APP_URL`) and `endpoints.allow` doesn't list it (`url_host_not_allowed`).
+
+**On every attempt**, whichever client sends (the package's own or one you bound to `WebhookHttpClientToken`), the port and host rules run again before anything is resolved: a port outside `endpoints.ports` fails the delivery for good with `invalid_url` (the endpoint stays enabled: fix the URL or the setting), and a refused host fails it with `ssrf_blocked` and disables the endpoint. Then:
+
+- the package's resolver asks DNS (c-ares, off the libuv threadpool, A and AAAA, one try, a timeout of min(5 s, `delivery.timeoutMs` / 3)); it reads no hosts file and adds no search domains;
+- every answer is checked: the framework's private, loopback, link-local, CGNAT and metadata ranges, Azure's host agent address and your app's literal `APP_URL` address, IPv4-mapped, NAT64 and 6to4 forms included. One refused answer blocks the name (`ssrf_blocked`, endpoint disabled);
+- the client connects to the address it checked (no DNS rebinding), verifies TLS normally, follows no redirect and reads at most `delivery.maxResponseBytes`;
+- the whole attempt (DNS, connect, TLS, response) ends within `delivery.timeoutMs`: a nameserver that never answers ends as a retryable `dns_failed`, anything slower as `timeout`, and nothing is sent.
+
+TLS verification is never relaxed by the package, and proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NODE_USE_ENV_PROXY`) are not used. If the process runs with `NODE_TLS_REJECT_UNAUTHORIZED=0`, which turns certificate checks off for everything, the app logs a warning at boot.
+
+A client you bind to `WebhookHttpClientToken` keeps its own resolver: the package still applies the ports, `endpoints.allow`, no redirects and the attempt deadline, but checks Azure's host agent address only in URLs, not in that resolver's answers.
+
+### Settings
+
+| `config/webhooks.ts` | Default | |
+|---|---|---|
+| `endpoints.allowHttp` | `false` | Allow `http:` endpoints. For local development: payloads and signatures cross the network unencrypted, and the app logs a warning at boot outside the `local` environment. |
+| `endpoints.allowIpLiterals` | `false` | Allow IP addresses as hosts (the address checks still run on every attempt). |
+| `endpoints.ports` | `[443]`, plus `80` with `allowHttp` | The only ports deliveries connect to (1 to 20 ports, each 1–65535). |
+| `endpoints.allow` | `[]` | CIDR ranges or host names (`*.example.com` for subdomains) deliveries may reach despite the guard, including your app's own host. **Every team's endpoints can reach what is listed**: list only receivers meant for all of them. |
+| `delivery.timeoutMs` | `15000` | The whole attempt, DNS included (1,000–60,000). |
+| `delivery.maxResponseBytes` | `1048576` (1 MiB) | The most of a response read, then thrown away (1 KiB–4 MiB). A larger response, even a `2xx`, is a retried failure. |
 
 ## Who may manage endpoints
 

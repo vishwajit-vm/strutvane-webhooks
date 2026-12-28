@@ -1,15 +1,97 @@
-# strutvane-webhooks
+# @strutvane/webhooks
 
-> **Status: planned, not built yet.** This repository reserves the name and will hold the package when it is built. Nothing here is usable today.
+Signed outgoing webhooks and verified incoming webhooks for [Strutvane](https://github.com/vishwajit-vm/strutvane) apps, following the [Standard Webhooks 1.0.0](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md) specification (read 2026-12-28). It plays the part of spatie/laravel-webhook-server plus laravel-webhook-client.
 
-**Webhooks**: Send and receive signed webhooks.
+> **Status: 0.1 in development** (branch `feat/webhooks-0.1`, not on npm yet). Design: hub [RFC-0035](https://github.com/vishwajit-vm/strutvane/blob/rfc/webhooks/docs/rfcs/0035-webhooks.md) (draft).
 
 | | |
 |---|---|
-| Package | `@strutvane/webhooks` (not published yet) |
-| Part of | [Strutvane](https://github.com/vishwajit-vm/strutvane), a TypeScript framework and package ecosystem for B2B apps, in the spirit of Laravel |
-| Roadmap | phase 5, planned for the 1.x line ([delivery plan](https://github.com/vishwajit-vm/strutvane/blob/main/docs/21-delivery-plan.md)) |
-| Docs | https://vishwajit-vm.github.io/strutvane-docs/ |
+| Package | `@strutvane/webhooks` |
+| Needs | `@strutvane/framework` ^0.5.0 (peer) |
 | License | MIT |
 
-When it is ready it installs itself into a Strutvane app with `node strut install:webhooks`.
+## What it does
+
+- **Endpoints per team.** Each team (tenant) registers HTTPS endpoints and subscribes them to events from a catalogue you define in `config/webhooks.ts`. Nothing outside the catalogue is ever sent.
+- **Signed requests.** Every request carries `webhook-id`, `webhook-timestamp` and `webhook-signature` (`v1,` HMAC-SHA256 over `id.timestamp.body`), so receivers can use any Standard Webhooks library.
+- **Delivery through the queue.** Retries back off (5 s, 5 min, 30 min, 2 h, 5 h, 10 h, 14 h, 20 h, 24 h, with jitter), honour `Retry-After` on 429/503, stop after `maxAttempts`, and every attempt is logged (status, duration, error code; never the response body).
+- **Endpoints switch themselves off** after `410 Gone`, after too many failures in a row, or when the address turns out to be internal. An event `webhooks.endpoint.disabled` is emitted.
+- **Secret rotation with overlap.** The old secret is still sent next to the new one for `overlapHours` (default 24), so receivers can switch without dropping a message. Secrets are stored encrypted with the app key and shown only once.
+- **SSRF guard.** URLs must be HTTPS, without credentials or IP literals; at every attempt the host is resolved and private, loopback, link-local, metadata and CGNAT addresses are refused (the framework's `HttpClient`, with the address pinned). Redirects are never followed; responses are capped in size and time.
+- **Incoming verification.** `verifiedWebhook('billing', handler)` checks the signature in constant time, the timestamp tolerance (5 minutes) and the body size, and refuses replays of a message id.
+- **Admin API and screens.** `/api/_webhooks/*` (endpoints, deliveries, events, rotate, ping, retry) and two screens for `@strutvane/ui`.
+
+## Install
+
+```bash
+npm install @strutvane/webhooks
+node strut install:webhooks
+node strut migrate
+```
+
+The installer writes `config/webhooks.ts`, `app/policies/webhook-endpoint.policy.ts` (denies everyone until you say who) and the migration, and adds the provider. Run a queue worker (`node strut queue:work`) and the scheduler: `webhooks:retry` runs every minute (it also sends retries when the queue connection is `sync`, which ignores delays).
+
+## Sending
+
+List the events teams may subscribe to:
+
+```ts
+// config/webhooks.ts
+export default defineConfig(() => ({
+  events: {
+    'invoice.paid': { description: 'An invoice was paid', fields: ['id', 'total', 'currency'] },
+    'post.created': { description: 'A post was published', fields: ['id', 'title'] },
+  },
+}))
+```
+
+Any listed event emitted on the event bus (including model events such as `post.created`) is sent to the subscribed endpoints of the team it was emitted in. A model event sends only the listed fields (or only the id). You can also send directly:
+
+```ts
+import { webhooks } from '@strutvane/webhooks'
+
+await webhooks().send('invoice.paid', { id: invoice.id, total: invoice.total })
+```
+
+Sending is idempotent per event id: the same domain event never creates two deliveries.
+
+## Who may manage endpoints
+
+Two checks, both deny by default:
+
+1. The `WebhookEndpoint` policy (`app/policies/webhook-endpoint.policy.ts`): `viewAny`, `create` (sees the draft URL and events), `update` (also rotate, ping, retry) and `delete`.
+2. For the screens, the `webhooks.manage` permission (the framework refuses tenant screens without a permission).
+
+## Receiving
+
+```ts
+// config/webhooks.ts
+export default defineConfig((env) => ({
+  incoming: { billing: { secrets: [env.string('BILLING_WEBHOOK_SECRET', '')] } },
+}))
+
+// routes/api.ts
+import { verifiedWebhook } from '@strutvane/webhooks'
+
+router.post('/webhooks/billing', verifiedWebhook('billing', async ({ payload }) => {
+  // payload is unknown: validate it like any input.
+}))
+```
+
+A bad signature or an old timestamp answers `401`, an oversized body `413`. A replayed message id answers `200 { duplicate: true }` without calling your handler. If your handler throws, the id is forgotten so the sender's retry is accepted.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `node strut webhooks:retry [--tenant=<uuid>]` | Sends deliveries whose retry is due (scheduled every minute without tenancy). |
+| `node strut webhooks:prune [--tenant=<uuid>]` | Deletes finished deliveries older than `retentionDays` and expired receipts (daily). |
+
+With tenancy on, schedule both per tenant with `--tenant`.
+
+## Development
+
+```bash
+npm ci
+npm run ci   # Biome, tsc, Vitest with coverage (SQLite and PGlite in process), tsdown
+```

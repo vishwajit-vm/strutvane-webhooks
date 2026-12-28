@@ -17,7 +17,7 @@ Signed outgoing webhooks and verified incoming webhooks for [Strutvane](https://
 - **Delivery through the queue.** Retries back off (5 s, 5 min, 30 min, 2 h, 5 h, 10 h, 14 h, 20 h, 24 h, with jitter), honour `Retry-After` on 429/503, stop after `maxAttempts`, and every attempt is logged (status, duration, error code; never the response body).
 - **Endpoints switch themselves off** after `410 Gone`, after too many failures in a row, or when the address turns out to be internal. An event `webhooks.endpoint.disabled` is emitted.
 - **Secret rotation with overlap.** The old secret is still sent next to the new one for `overlapHours` (default 24), so receivers can switch without dropping a message. Secrets are stored encrypted with the app key and shown only once.
-- **SSRF guard.** URLs must be HTTPS, without credentials or IP literals; at every attempt the host is resolved and private, loopback, link-local, metadata and CGNAT addresses are refused (the framework's `HttpClient`, with the address pinned). Redirects are never followed; responses are capped in size and time.
+- **SSRF guard.** URLs must be HTTPS, without credentials or IP literals; at every attempt the host is resolved and private, loopback, link-local, metadata and CGNAT addresses are refused (the framework's `HttpClient`, with the address pinned). Redirects are never followed; responses are capped in size and time. Deliveries use the package's own client (`WebhookHttpClientToken`), never the app's `HttpClientToken`, so hosts the app allows for its own integrations stay out of reach of teams' endpoints.
 - **Incoming verification.** `verifiedWebhook('billing', handler)` checks the signature in constant time, the timestamp tolerance (5 minutes) and the body size, and refuses replays of a message id.
 - **Admin API and screens.** `/api/_webhooks/*` (endpoints, deliveries, events, rotate, ping, retry) and two screens for `@strutvane/ui`.
 
@@ -55,11 +55,13 @@ await webhooks().send('invoice.paid', { id: invoice.id, total: invoice.total })
 
 Sending is idempotent per event id: the same domain event never creates two deliveries.
 
+Use a real queue connection in production. With `sync`, each delivery runs inside the request that emitted the event (holding it for up to `timeoutMs` per endpoint), and retries wait for `webhooks:retry`.
+
 ## Who may manage endpoints
 
 Two checks, both deny by default:
 
-1. The `WebhookEndpoint` policy (`app/policies/webhook-endpoint.policy.ts`): `viewAny`, `create` (sees the draft URL and events), `update` (also rotate, ping, retry) and `delete`.
+1. The `WebhookEndpoint` policy (`app/policies/webhook-endpoint.policy.ts`): `viewAny` (sees endpoints with full URLs and every payload sent), `create` (sees the draft URL and events; also asked when an update changes them), `update` (also rotate, ping, retry) and `delete`. A ping is allowed once a minute per endpoint.
 2. For the screens, the `webhooks.manage` permission (the framework refuses tenant screens without a permission).
 
 ## Receiving

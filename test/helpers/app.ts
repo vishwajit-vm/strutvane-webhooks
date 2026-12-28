@@ -225,6 +225,8 @@ export interface WebhooksAppOptions {
   readonly migrationTenancy?: boolean
   /** No migration at all (the "not migrated" scenario). */
   readonly skipMigrations?: boolean
+  /** Extra app routes under `/api` (the incoming-webhook suites add theirs here). */
+  readonly routes?: Parameters<Application['addRoutes']>[0]
 }
 
 export interface WebhooksApp {
@@ -303,7 +305,11 @@ export async function webhooksApp(options: WebhooksAppOptions = {}): Promise<Web
       await connection.run(sql`SET ROLE app_runtime`)
     })
   }
+  const routes = options.routes
   class TestProvider extends ServiceProvider {
+    override register(app: Application): void {
+      if (routes !== undefined) app.addRoutes(routes, { prefix: '/api', group: 'api' })
+    }
     override boot(app: Application): void {
       // The auth package's job in a real app: the actor's tenant becomes the request's tenant.
       app.make(HooksToken).on(

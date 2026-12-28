@@ -278,14 +278,16 @@ export class WebhookService {
 
   /**
    * The event-bus bridge: an event listed in the catalogue (with `listen`) is sent in the tenant
-   * it was emitted in. In a tenancy app an event without a tenant is skipped (logged): there is
-   * no team whose endpoints it could go to.
+   * it was emitted in: its `tenantId`, else the tenant the emitting code runs in (the bus calls
+   * listeners in the emitter's context, and `bus.emit` does not copy the context's tenant onto
+   * the event). In a tenancy app an event with neither is skipped (logged): there is no team
+   * whose endpoints it could go to.
    *
    * @example
    * bus.on('invoice.paid', (event) => service.handleEvent(event))
    */
   async handleEvent(event: DomainEvent): Promise<void> {
-    const tenant = event.tenantId
+    const tenant = event.tenantId ?? currentTenant()
     if (this.#o.tenancy && tenant === undefined) {
       this.#o.logger.debug('webhooks: an event without a tenant was not sent', {
         event: event.type,

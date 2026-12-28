@@ -558,3 +558,16 @@ describe('errors', () => {
     expect(error.status).toBe(409)
   })
 })
+
+describe('delivery.maxInFlightPerTenant', () => {
+  it('defaults to 10, accepts 0 to 1000 and refuses anything else', () => {
+    expect(resolveSettings(undefined).delivery.maxInFlightPerTenant).toBe(10)
+    expect(
+      resolveSettings({ delivery: { maxInFlightPerTenant: 0 } }).delivery.maxInFlightPerTenant,
+    ).toBe(0)
+    for (const bad of [-1, 1001, 2.5, '5'])
+      expect(() => resolveSettings({ delivery: { maxInFlightPerTenant: bad } })).toThrow(
+        expect.objectContaining({ code: 'webhooks_invalid_config' }),
+      )
+  })
+})

@@ -127,6 +127,7 @@ describe('fan-out past the cap', () => {
       last_failure_at: null,
       registered_at: fx.clock.now(),
       changed_at: fx.clock.now(),
+      slot: 99,
     })
     await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }))
     expect(fx.http.recorded().map((r) => r.url)).toEqual(['https://b.example.com/in'])

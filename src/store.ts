@@ -15,7 +15,7 @@
  */
 import { type SqlFragment, sql } from '@strutvane/framework/database'
 import { isUniqueViolation } from './errors.ts'
-import { ATTEMPTS_TABLE, DELIVERIES_TABLE, ENDPOINTS_TABLE } from './names.ts'
+import { ATTEMPTS_TABLE, DELIVERIES_TABLE, ENDPOINTS_TABLE, TENANTS_TABLE } from './names.ts'
 import {
   hasTable,
   type ModelRow,
@@ -203,29 +203,76 @@ export class WebhookStore {
     return this.#endpoints.query().count()
   }
 
-  /** Insert an endpoint (already validated, secret already sealed). */
+  /** The endpoint slots the tenant uses (see {@link insertEndpoint}). */
+  async usedSlots(): Promise<number[]> {
+    const rows = await this.#endpoints.query().get()
+    return rows.map((row) => numberValue(row['slot']) ?? 0)
+  }
+
+  /**
+   * Insert an endpoint (already validated, secret already sealed) in `slot`. `undefined` when
+   * another request took that slot first: the unique `(tenant, slot)` index is what makes the
+   * endpoint cap hold under concurrent creates, on every engine. The insert runs in a nested
+   * transaction, so the violation doesn't abort an outer one on PostgreSQL.
+   */
   async insertEndpoint(values: {
     readonly url: string
     readonly description: string
     readonly events: readonly string[]
     readonly secret: string
+    readonly slot: number
     readonly now: number
-  }): Promise<StoredEndpoint> {
-    const row = await this.#endpoints.forceCreate({
-      url: values.url,
-      description: values.description,
-      events: JSON.stringify(values.events),
-      secret: values.secret,
-      previous_secret: null,
-      previous_secret_until: null,
-      disabled_reason: null,
-      consecutive_failures: 0,
-      last_success_at: null,
-      last_failure_at: null,
-      registered_at: values.now,
-      changed_at: values.now,
-    })
+  }): Promise<StoredEndpoint | undefined> {
+    let row: ModelRow
+    try {
+      row = await this.transaction(() =>
+        this.#endpoints.forceCreate({
+          url: values.url,
+          description: values.description,
+          events: JSON.stringify(values.events),
+          secret: values.secret,
+          previous_secret: null,
+          previous_secret_until: null,
+          disabled_reason: null,
+          consecutive_failures: 0,
+          last_success_at: null,
+          last_failure_at: null,
+          registered_at: values.now,
+          changed_at: values.now,
+          slot: values.slot,
+        }),
+      )
+    } catch (error) {
+      if (isUniqueViolation(error)) return undefined
+      throw error
+    }
     return toEndpoint(row)
+  }
+
+  // ---- the tenant list ----------------------------------------------------------------------
+
+  /** Has `webhook_tenants` been migrated? */
+  tenantListInstalled(): boolean {
+    return hasTable(rowModel(TENANTS_TABLE))
+  }
+
+  /**
+   * Record that `tenant` has endpoints (idempotent). Rows are never removed: a tenant without
+   * work costs the commands two cheap queries, and removing could race with a new endpoint.
+   */
+  async rememberTenant(tenant: string, now: number): Promise<void> {
+    const model = rowModel(TENANTS_TABLE)
+    try {
+      await model.transaction(() => model.forceCreate({ tenant_key: tenant, registered_at: now }))
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error
+    }
+  }
+
+  /** Every tenant recorded by {@link rememberTenant}, oldest first. */
+  async tenants(): Promise<string[]> {
+    const rows = await rowModel(TENANTS_TABLE).query().orderBy('id', 'asc').get()
+    return rows.map((row) => textValue(row['tenant_key']) ?? '').filter((key) => key !== '')
   }
 
   /** One endpoint of the tenant, or `undefined`. */
@@ -496,19 +543,50 @@ export class WebhookStore {
    * attempt counter moves in the same statement. The claimed attempt number, or `undefined` when
    * someone else has it (or it is not due).
    */
-  async claim(id: string, now: number, claimMs: number): Promise<number | undefined> {
+  async claim(
+    id: string,
+    now: number,
+    claimMs: number,
+    maxInFlight = 0,
+  ): Promise<number | undefined> {
     const key = idNumber(id)
     if (key === undefined) return undefined
     const model = this.#deliveries
     const tenant = tenantCondition(model, this.#tenant())
+    // The tenant's live claims, counted in the same statement. The count sits in a derived
+    // table: MySQL refuses a subquery on the table being updated otherwise (error 1093), and
+    // SQLite and PostgreSQL accept the same form.
+    const capped =
+      maxInFlight > 0
+        ? sql` AND (SELECT ${sql.id('n')} FROM (SELECT COUNT(*) AS ${sql.id('n')} FROM ${sql.id(DELIVERIES_TABLE)} WHERE ${tenant.where}${sql.id('status')} = ${'sending'} AND ${sql.id('claimed_until')} >= ${now}) AS ${sql.id('in_flight')}) < ${maxInFlight}`
+        : sql``
     const result = await runStatement(
       model,
       'webhooks: claim a delivery',
-      sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${'sending'}, ${sql.id('attempts')} = ${sql.id('attempts')} + 1, ${sql.id('claimed_until')} = ${now + claimMs} WHERE ${tenant.where}${sql.id('id')} = ${key} AND ((${sql.id('status')} = ${'pending'} AND ${sql.id('next_attempt_at')} <= ${now}) OR (${sql.id('status')} = ${'sending'} AND ${sql.id('claimed_until')} < ${now}))`,
+      sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${'sending'}, ${sql.id('attempts')} = ${sql.id('attempts')} + 1, ${sql.id('claimed_until')} = ${now + claimMs} WHERE ${tenant.where}${sql.id('id')} = ${key} AND ((${sql.id('status')} = ${'pending'} AND ${sql.id('next_attempt_at')} <= ${now}) OR (${sql.id('status')} = ${'sending'} AND ${sql.id('claimed_until')} < ${now}))${capped}`,
       tenant.options,
     )
     if (result.rowsAffected !== 1) return undefined
     return (await this.findDelivery(id))?.attempts
+  }
+
+  /**
+   * Put a claimable delivery (pending and due, or with an expired claim) back to `pending` until
+   * `until`, without counting an attempt: the tenant was at its in-flight cap. `true` when this
+   * call deferred it (`false`: someone else claimed it, or it is not due).
+   */
+  async defer(id: string, now: number, until: number): Promise<boolean> {
+    const key = idNumber(id)
+    if (key === undefined) return false
+    const model = this.#deliveries
+    const tenant = tenantCondition(model, this.#tenant())
+    const result = await runStatement(
+      model,
+      'webhooks: defer a delivery over the in-flight cap',
+      sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${'pending'}, ${sql.id('next_attempt_at')} = ${until}, ${sql.id('claimed_until')} = ${null} WHERE ${tenant.where}${sql.id('id')} = ${key} AND ((${sql.id('status')} = ${'pending'} AND ${sql.id('next_attempt_at')} <= ${now}) OR (${sql.id('status')} = ${'sending'} AND ${sql.id('claimed_until')} < ${now}))`,
+      tenant.options,
+    )
+    return result.rowsAffected === 1
   }
 
   /**

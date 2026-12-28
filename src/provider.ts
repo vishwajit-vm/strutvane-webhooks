@@ -15,8 +15,7 @@
  * - **Domain events:** listens to every catalogue event with `listen` (default), emits
  *   `webhooks.endpoint.disabled`.
  * - **Commands and schedule:** `webhooks:retry` (every minute), `webhooks:prune` (daily). With
- *   tenancy on they need `--tenant`, so only the receipt part of the prune is scheduled and the
- *   boot warns with how to schedule the rest per tenant.
+ *   tenancy on they visit every tenant that registered an endpoint (`webhook_tenants`).
  * - **Screens:** the endpoints and deliveries screens for `@strutvane/ui` (framework 0.5).
  *
  * Failure scenarios:
@@ -138,10 +137,12 @@ export class WebhooksServiceProvider extends ServiceProvider {
       run: (work) => app.run(work),
       now: () => app.make(ClockToken).now(),
       tenancy,
+      logger: () => app.make(LoggerToken).child({ module: 'webhooks' }),
     }))
       app.addCommand(command)
+    // With tenancy on, both visit every tenant on the package's own list (src/commands.ts).
     app.addSchedule((schedule) => {
-      if (!tenancy) schedule.command('webhooks:retry').everyMinute()
+      schedule.command('webhooks:retry').everyMinute()
       schedule.command('webhooks:prune').daily()
     })
   }
@@ -151,10 +152,6 @@ export class WebhooksServiceProvider extends ServiceProvider {
     const container = app.container
     const logger = container.make(LoggerToken).child({ module: 'webhooks' })
     const tenancy = tenancyOn(app)
-    if (tenancy)
-      logger.warn('webhooks: schedule webhooks:retry and webhooks:prune per tenant', {
-        hint: "Tenancy is on, so they need --tenant=<uuid>: add schedule.command('webhooks:retry', ['--tenant=<uuid>']).everyMinute() (and webhooks:prune daily) for your tenants.",
-      })
     if (!container.has(ReceiptStoreToken))
       container.value(ReceiptStoreToken, new DatabaseReceiptStore())
     const clock = container.make(ClockToken)

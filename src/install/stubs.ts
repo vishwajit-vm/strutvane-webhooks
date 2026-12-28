@@ -50,6 +50,12 @@ export default defineConfig(() => ({
     maxAttempts: 10,
     /** The largest body sent, in bytes. */
     maxPayloadBytes: 65_536,
+    /**
+     * Attempts one team may have in flight at once (0: no limit). Over it, deliveries wait a few
+     * seconds instead of holding more queue workers, so a team's slow receivers can't hold up
+     * everyone else's webhooks.
+     */
+    maxInFlightPerTenant: 10,
   },
   endpoints: {
     /** The most endpoints one team may register. */
@@ -151,11 +157,14 @@ export function migrationSource(tenancy: boolean, column = 'tenant_id'): string 
 // Webhooks (@strutvane/webhooks). Times are epoch milliseconds. { internal: true }: no API resource
 // and no admin screen of their own (the package serves its own).
 // - webhook_endpoints: secret and previous_secret are encrypted with the app key (never shown
-//   again after creation); an endpoint is enabled while disabled_reason is null.
+//   again after creation); an endpoint is enabled while disabled_reason is null. slot (1 to
+//   endpoints.maxPerTenant, unique per tenant) makes the endpoint cap hold under concurrent creates.
 // - webhook_deliveries: one row per message and endpoint; payload is the exact body signed.
 //   (registered_at, changed_at and queued_at: created_at/updated_at are the framework's own.)
 // - webhook_attempts: one row per HTTP attempt (no response body is stored).
 // - webhook_receipts: message ids of accepted incoming webhooks (replay protection).
+// - webhook_tenants: the tenants that registered an endpoint (the retry and prune commands visit
+//   each; only ids, no data).
 export default migration({
   up(schema) {
     schema.create(
@@ -174,6 +183,8 @@ ${tenant}        t.string('url', 2048)
         t.bigInteger('last_failure_at').nullable()
         t.bigInteger('registered_at')
         t.bigInteger('changed_at')
+        t.integer('slot')
+        t.unique([${lead}'slot'])
         t.index([${lead}'disabled_reason'])
       },
       { internal: true },
@@ -227,8 +238,19 @@ ${tenant}        t.bigInteger('delivery_id')
       },
       { internal: true, global: true },
     )
+    schema.create(
+      'webhook_tenants',
+      (t) => {
+        t.id()
+        t.string('tenant_key', 64)
+        t.bigInteger('registered_at')
+        t.unique(['tenant_key'])
+      },
+      { internal: true, global: true },
+    )
   },
   down(schema) {
+    schema.dropIfExists('webhook_tenants')
     schema.dropIfExists('webhook_receipts')
     schema.dropIfExists('webhook_attempts')
     schema.dropIfExists('webhook_deliveries')

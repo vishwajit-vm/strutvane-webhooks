@@ -50,6 +50,12 @@ type Mutable<T> = { -readonly [K in keyof T]: T[K] }
 /** How long a claim lasts beyond the request timeout before another worker may take over. */
 export const CLAIM_GRACE_MS = 60_000
 
+/** How many times a create looks for a free endpoint slot before giving up with a 409. */
+export const SLOT_ROUNDS = 5
+
+/** How long a delivery over the in-flight cap waits, at least (up to twice this, jittered). */
+export const DEFER_SECONDS = 15
+
 /** The shortest time between two pings of one endpoint. */
 export const PING_COOLDOWN_MS = 60_000
 
@@ -370,8 +376,17 @@ export class WebhookService {
     this.#ready()
     const { store, settings, now: clock } = this.#o
     const claimedAt = clock()
-    const attempt = await store.claim(id, claimedAt, settings.delivery.timeoutMs + CLAIM_GRACE_MS)
-    if (attempt === undefined) return undefined
+    const cap = settings.delivery.maxInFlightPerTenant
+    const attempt = await store.claim(
+      id,
+      claimedAt,
+      settings.delivery.timeoutMs + CLAIM_GRACE_MS,
+      cap,
+    )
+    if (attempt === undefined) {
+      if (cap > 0) await this.#deferOverCap(id, claimedAt)
+      return undefined
+    }
     const delivery = await store.findDelivery(id)
     const endpoint =
       delivery === undefined ? undefined : await store.findEndpoint(delivery.endpointId)
@@ -431,6 +446,29 @@ export class WebhookService {
     })
     await this.#settle(delivery, endpoint, attempt, verdict, result.statusCode, finished)
     return verdict
+  }
+
+  /**
+   * The claim failed: when the delivery is still claimable, the tenant was at its in-flight cap,
+   * so the delivery waits a little (no attempt counted, nothing dropped) and the worker is free
+   * for other tenants at once.
+   */
+  async #deferOverCap(id: string, now: number): Promise<void> {
+    const seconds = DEFER_SECONDS + Math.floor((this.#o.random ?? Math.random)() * DEFER_SECONDS)
+    if (!(await this.#o.store.defer(id, now, now + seconds * 1000))) return
+    this.#o.logger.debug('webhooks: a delivery was deferred (tenant at its in-flight cap)', {
+      delivery: id,
+      seconds,
+    })
+    if (!this.#o.jobs.delays()) return
+    try {
+      await this.#o.jobs.later(id, seconds)
+    } catch (error) {
+      this.#o.logger.warn('webhooks: a retry could not be queued; the sweep sends it', {
+        delivery: id,
+        ...errorFields(error),
+      })
+    }
   }
 
   /** The secrets to sign with: the current one, then the previous one while it overlaps. */
@@ -597,17 +635,49 @@ export class WebhookService {
   async createEndpoint(draft: EndpointDraft): Promise<EndpointWithSecret> {
     this.#ready()
     const { store, settings, box } = this.#o
-    if ((await store.countEndpoints()) >= settings.endpoints.maxPerTenant)
-      throw new WebhooksError('webhooks_limit_reached')
+    const cap = settings.endpoints.maxPerTenant
     const secret = generateSecret()
-    const endpoint = await store.insertEndpoint({
-      url: draft.url,
-      description: draft.description,
-      events: draft.events.slice(0, MAX_SUBSCRIPTIONS),
-      secret: box.seal(secret),
-      now: this.#o.now(),
+    const sealed = box.seal(secret)
+    // Each endpoint takes the lowest free slot from 1 to the cap; the unique (tenant, slot) index
+    // lets only one of two concurrent creates have a slot, and the loser looks again. So the cap
+    // holds under any concurrency, on every engine, without locks.
+    for (let round = 0; round < SLOT_ROUNDS; round += 1) {
+      const used = new Set(await store.usedSlots())
+      if (used.size >= cap) throw new WebhooksError('webhooks_limit_reached')
+      let slot = 1
+      while (used.has(slot)) slot += 1
+      if (slot > cap) throw new WebhooksError('webhooks_limit_reached')
+      const now = this.#o.now()
+      const endpoint = await store.insertEndpoint({
+        url: draft.url,
+        description: draft.description,
+        events: draft.events.slice(0, MAX_SUBSCRIPTIONS),
+        secret: sealed,
+        slot,
+        now,
+      })
+      if (endpoint === undefined) continue
+      const tenant = currentTenant()
+      if (this.#o.tenancy && tenant !== undefined && store.tenantListInstalled())
+        await store.rememberTenant(tenant, now)
+      return { endpoint: endpointView(endpoint), secret }
+    }
+    throw new WebhooksError('webhooks_conflict', {
+      message: 'Endpoints were being created at the same time. Try again.',
     })
-    return { endpoint: endpointView(endpoint), secret }
+  }
+
+  /**
+   * Every tenant that has registered an endpoint (tenancy apps; the retry and prune commands
+   * visit each). Empty without tenancy or before the migration.
+   *
+   * @example
+   * for (const tenant of await service.knownTenants()) await runWithTenant(tenant, () => service.sweep())
+   */
+  async knownTenants(): Promise<string[]> {
+    const { store, tenancy } = this.#o
+    if (!tenancy || !store.tenantListInstalled()) return []
+    return store.tenants()
   }
 
   /** One endpoint of the tenant. */

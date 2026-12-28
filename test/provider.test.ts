@@ -143,18 +143,22 @@ describe('WebhooksServiceProvider', () => {
     ).rejects.toThrow(/UUID/)
   })
 
-  it('with tenancy on, schedules only the prune, warns, and runs the commands per --tenant', async () => {
+  it('with tenancy on, schedules both and runs them per --tenant', async () => {
     const fx = await webhooksApp({ tenancy: true })
-    expect(scheduled(fx)).toEqual([{ name: 'webhooks:prune', when: 'daily' }])
-    expect(fx.logger.messages('warn')).toContain(
-      'webhooks: schedule webhooks:retry and webhooks:prune per tenant',
-    )
-    // Without --tenant: receipts only for prune; retry explains how to name tenants.
+    expect(scheduled(fx)).toEqual([
+      { name: 'webhooks:retry', when: 'minute' },
+      { name: 'webhooks:prune', when: 'daily' },
+    ])
+    expect(fx.logger.messages('warn')).toEqual([])
+    // No tenant has endpoints yet: nothing to visit.
     expect((await command(fx, 'webhooks:prune').run({ flags: {}, out })).data).toEqual({
       deliveries: 0,
       receipts: 0,
     })
-    await expect(command(fx, 'webhooks:retry').run({ flags: {}, out })).rejects.toThrow(/--tenant/)
+    expect((await command(fx, 'webhooks:retry').run({ flags: {}, out })).data).toEqual({
+      attempted: 0,
+      succeeded: 0,
+    })
     await endpoint(fx, {}, TENANT_A)
     fx.http.fake({ '*': { status: 500 } })
     await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }), TENANT_A)

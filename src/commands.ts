@@ -1,16 +1,19 @@
 /**
  * The console commands: `webhooks:retry` (scheduled every minute) and `webhooks:prune` (daily).
  *
- * In a tenancy app the webhook tables are per tenant, and 0.5 can't list tenants (RFC-0035 §11
- * gap 4), so both take `--tenant=<uuid>` (repeatable) and the app schedules them per tenant; the
- * provider's boot warns with how. Without `--tenant` in a tenancy app they fail with that fix.
+ * In a tenancy app the webhook tables are per tenant. The framework can't list tenants yet
+ * (RFC-0035 §11 gap 4), so the package keeps its own list (`webhook_tenants`: every tenant that
+ * registered an endpoint) and, without `--tenant`, both commands visit each listed tenant in
+ * turn (inside that tenant, so row-level security applies). `--tenant=<uuid>` (repeatable) limits
+ * them to the named tenants. One tenant's failure is logged and the others still run.
  *
  * @module
  */
 import type { AnyCommand } from '@strutvane/framework/console'
 import { defineCommand } from '@strutvane/framework/console'
+import type { Logger } from '@strutvane/framework/contracts'
 import { runWithTenant } from '@strutvane/framework/database'
-import { WebhooksError } from './errors.ts'
+import { errorFields, WebhooksError } from './errors.ts'
 import type { ReceiptStore } from './incoming/receipts.ts'
 import type { WebhookService } from './service.ts'
 
@@ -23,7 +26,7 @@ const TENANT_FLAG = {
   tenant: {
     type: 'string',
     multiple: true,
-    description: 'Work inside this tenant (repeatable); needed when tenancy is on',
+    description: 'Work inside this tenant only (repeatable); default: every tenant with endpoints',
   },
 } as const
 
@@ -34,6 +37,7 @@ export interface CommandOptions {
   readonly run: Runner
   readonly now: () => number
   readonly tenancy: boolean
+  readonly logger: () => Logger
 }
 
 /**
@@ -43,7 +47,7 @@ export interface CommandOptions {
  * for (const command of webhookCommands(options)) app.addCommand(command)
  */
 export function webhookCommands(options: CommandOptions): readonly AnyCommand[] {
-  const { service, receipts, run, now, tenancy } = options
+  const { service, receipts, run, now } = options
   return [
     defineCommand({
       name: 'webhooks:retry',
@@ -54,11 +58,12 @@ export function webhookCommands(options: CommandOptions): readonly AnyCommand[] 
       examples: ['node strut webhooks:retry', 'node strut webhooks:retry --tenant=<uuid>'],
       async run(ctx) {
         const totals = { attempted: 0, succeeded: 0 }
-        await perTenant(ctx.flags.tenant, run, async () => {
+        const failed = await perTenant(ctx.flags.tenant, options, async () => {
           const done = await service().sweep()
           totals.attempted += done.attempted
           totals.succeeded += done.succeeded
         })
+        if (failed > 0) ctx.out.warn(`${failed} tenant(s) failed; see the app log.`)
         ctx.out.success(
           `Attempted ${totals.attempted} delivery(ies); ${totals.succeeded} succeeded.`,
         )
@@ -74,13 +79,10 @@ export function webhookCommands(options: CommandOptions): readonly AnyCommand[] 
       examples: ['node strut webhooks:prune', 'node strut webhooks:prune --tenant=<uuid>'],
       async run(ctx) {
         let deliveries = 0
-        // In a tenancy app without --tenant only the (global) receipts are pruned: that is what the
-        // provider schedules there, so the daily run doesn't fail.
-        if (!tenancy || tenantList(ctx.flags.tenant).length > 0)
-          await perTenant(ctx.flags.tenant, run, async () => {
-            deliveries += await service().prune()
-          })
-        else ctx.out.info('Tenancy is on: deliveries are pruned per tenant with --tenant=<uuid>.')
+        const failed = await perTenant(ctx.flags.tenant, options, async () => {
+          deliveries += await service().prune()
+        })
+        if (failed > 0) ctx.out.warn(`${failed} tenant(s) failed; see the app log.`)
         const store = receipts()
         const expired = store === undefined ? 0 : await run(() => store.prune(now()))
         ctx.out.success(
@@ -92,22 +94,36 @@ export function webhookCommands(options: CommandOptions): readonly AnyCommand[] 
   ]
 }
 
-async function perTenant(flag: unknown, run: Runner, work: () => Promise<void>): Promise<void> {
-  const tenants = tenantList(flag)
-  await run(async () => {
-    if (tenants.length === 0) {
-      try {
-        await work()
-      } catch (error) {
-        if (error instanceof WebhooksError && error.code === 'webhooks_tenant_required')
-          throw usage(
-            'the webhook tables are kept per tenant: name the tenants with --tenant=<uuid> (repeatable)',
-          )
-        throw error
-      }
-      return
+/**
+ * Run `work` once (no tenancy), inside each named tenant, or inside each tenant on the package's
+ * list. With several tenants, one failure is logged and the rest still run; the number of failed
+ * tenants is returned. A single run's error is thrown.
+ */
+async function perTenant(
+  flag: unknown,
+  options: CommandOptions,
+  work: () => Promise<void>,
+): Promise<number> {
+  const named = tenantList(flag)
+  return options.run(async () => {
+    if (!options.tenancy && named.length === 0) {
+      await work()
+      return 0
     }
-    for (const tenant of tenants) await runWithTenant(tenant, work)
+    const listed = named.length > 0 ? named : await options.service().knownTenants()
+    let failed = 0
+    for (const tenant of listed) {
+      // Only well-formed ids reach runWithTenant (the list is the package's own table).
+      if (!UUID.test(tenant)) continue
+      try {
+        await runWithTenant(tenant.toLowerCase(), work)
+      } catch (error) {
+        if (named.length > 0 && listed.length === 1) throw error
+        failed += 1
+        options.logger().error('webhooks: a tenant run failed', { tenant, ...errorFields(error) })
+      }
+    }
+    return failed
   })
 }
 

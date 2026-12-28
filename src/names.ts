@@ -22,6 +22,12 @@ export const ATTEMPTS_TABLE = 'webhook_attempts'
 /** The incoming replay-protection table (one row per received message id and source). */
 export const RECEIPTS_TABLE = 'webhook_receipts'
 
+/**
+ * The global list of tenants that have registered an endpoint, so `webhooks:retry` and
+ * `webhooks:prune` can visit every tenant without a framework tenant directory.
+ */
+export const TENANTS_TABLE = 'webhook_tenants'
+
 /** The queue job name (stable: it travels in job payloads). */
 export const DELIVER_JOB = 'webhooks.deliver'
 

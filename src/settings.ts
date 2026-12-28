@@ -77,6 +77,12 @@ export interface WebhooksSettings {
     readonly maxResponseBytes: number
     readonly connection: string | undefined
     readonly queue: string
+    /**
+     * The most attempts one tenant (the whole app without tenancy) may have in flight at once;
+     * 0 for no limit. A delivery over it is deferred, never dropped, so one team's slow
+     * receivers can't hold every queue worker.
+     */
+    readonly maxInFlightPerTenant: number
   }
   readonly endpoints: {
     readonly maxPerTenant: number
@@ -109,6 +115,7 @@ const DELIVERY_KEYS = [
   'maxResponseBytes',
   'connection',
   'queue',
+  'maxInFlightPerTenant',
 ] as const
 const ENDPOINT_KEYS = [
   'maxPerTenant',
@@ -121,6 +128,9 @@ const INCOMING_KEYS = ['secrets', 'toleranceSeconds', 'maxBytes'] as const
 const FIELD = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
 const QUEUE_NAME = /^[A-Za-z0-9_.-]{1,64}$/
 const ALLOW_ENTRY = /^[A-Za-z0-9*.:/_-]{1,255}$/
+
+/** The default per-tenant cap on attempts in flight (`delivery.maxInFlightPerTenant`). */
+export const DEFAULT_MAX_IN_FLIGHT = 10
 
 /** The largest catalogue accepted. */
 export const MAX_EVENTS = 500
@@ -163,6 +173,13 @@ export function resolveSettings(input: unknown): WebhooksSettings {
       ),
       connection: optionalName(delivery['connection'], 'delivery.connection'),
       queue: optionalName(delivery['queue'], 'delivery.queue') ?? 'default',
+      maxInFlightPerTenant: int(
+        delivery['maxInFlightPerTenant'],
+        'delivery.maxInFlightPerTenant',
+        0,
+        1000,
+        DEFAULT_MAX_IN_FLIGHT,
+      ),
     }),
     endpoints: Object.freeze({
       maxPerTenant: int(endpoints['maxPerTenant'], 'endpoints.maxPerTenant', 1, 1000, 25),

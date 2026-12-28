@@ -35,16 +35,10 @@ export const installer: DevkitInstaller = {
     if (!(await ctx.fs.exists(MIGRATION_PATH))) {
       const { tenancy, column } = await tenancyOf(ctx)
       await ctx.fs.write(MIGRATION_PATH, migrationSource(tenancy, column))
-      if (tenancy) {
+      if (tenancy)
         ctx.log.info(
-          'Tenancy is on: the webhook tables get a tenant column (and row-level security on PostgreSQL).',
+          'Tenancy is on: the webhook tables get a tenant column (and row-level security on PostgreSQL); webhooks:retry and webhooks:prune visit every tenant with endpoints.',
         )
-        // Without these the retry sweep never runs (a worker crash leaves deliveries unsent) and
-        // old deliveries are never pruned: the framework can't list tenants yet.
-        ctx.log.warn(
-          "Schedule both per tenant in your app's schedule: schedule.command('webhooks:retry', ['--tenant=<uuid>']).everyMinute() and schedule.command('webhooks:prune', ['--tenant=<uuid>']).daily().",
-        )
-      }
     }
     await ctx.app.addProvider(PROVIDER)
     await ctx.app.addConfig(CONFIG)

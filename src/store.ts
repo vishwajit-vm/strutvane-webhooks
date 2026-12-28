@@ -1,0 +1,677 @@
+/**
+ * The webhook tables, read and changed for the current tenant.
+ *
+ * Reads and inserts go through the ORM (tenant scope, row-level security on PostgreSQL). State
+ * changes are conditional, atomic `UPDATE`s (see `orm.ts` for why): a delivery is claimed with
+ * `status = 'pending' AND next_attempt_at <= now` (or an expired claim), and finished with
+ * `status = 'sending' AND attempts = <the claimed attempt>`, so two workers, a redelivered job and
+ * the retry sweep never send the same attempt twice, and a worker whose claim expired can't
+ * overwrite the result of the one that took over.
+ *
+ * An endpoint is enabled while `disabled_reason` is NULL: one column, so "enabled" and "why it is
+ * disabled" can never disagree.
+ *
+ * @module
+ */
+import { type SqlFragment, sql } from '@strutvane/framework/database'
+import { isUniqueViolation } from './errors.ts'
+import { ATTEMPTS_TABLE, DELIVERIES_TABLE, ENDPOINTS_TABLE } from './names.ts'
+import {
+  hasTable,
+  type ModelRow,
+  numberValue,
+  type RowModel,
+  type RowQuery,
+  rowModel,
+  runStatement,
+  tenantCondition,
+  textValue,
+} from './orm.ts'
+import type { AttemptError, DisableReason } from './retry.ts'
+
+/** A delivery's status. */
+export type DeliveryStatus = 'pending' | 'sending' | 'succeeded' | 'failed' | 'cancelled'
+
+/** Every delivery status (for query validation). */
+export const DELIVERY_STATUSES: readonly DeliveryStatus[] = Object.freeze([
+  'pending',
+  'sending',
+  'succeeded',
+  'failed',
+  'cancelled',
+])
+
+/** An attempt's outcome. */
+export type AttemptOutcome = 'succeeded' | 'failed'
+
+/**
+ * An endpoint row, typed. `secret` and `previousSecret` are the encrypted forms.
+ *
+ * @example
+ * const enabled = endpoint.disabledReason === undefined
+ */
+export interface StoredEndpoint {
+  readonly id: string
+  readonly url: string
+  readonly description: string
+  readonly events: readonly string[]
+  readonly secret: string
+  readonly previousSecret: string | undefined
+  readonly previousSecretUntil: number | undefined
+  readonly disabledReason: DisableReason | undefined
+  readonly consecutiveFailures: number
+  readonly lastSuccessAt: number | undefined
+  readonly lastFailureAt: number | undefined
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+/**
+ * A delivery row, typed.
+ *
+ * @example
+ * delivery.status // 'pending'
+ */
+export interface StoredDelivery {
+  readonly id: string
+  readonly endpointId: string
+  readonly event: string
+  readonly messageId: string
+  readonly payload: string
+  readonly status: DeliveryStatus
+  readonly attempts: number
+  readonly nextAttemptAt: number | undefined
+  readonly claimedUntil: number | undefined
+  readonly lastStatus: number | undefined
+  readonly lastError: string | undefined
+  readonly createdAt: number
+  readonly finishedAt: number | undefined
+}
+
+/**
+ * An attempt row, typed (no response body is ever stored).
+ *
+ * @example
+ * attempt.statusCode // 204
+ */
+export interface StoredAttempt {
+  readonly id: string
+  readonly deliveryId: string
+  readonly attempt: number
+  readonly startedAt: number
+  readonly durationMs: number
+  readonly statusCode: number | undefined
+  readonly outcome: AttemptOutcome
+  readonly error: string | undefined
+}
+
+/** One page of rows, newest first. */
+export interface Page<T> {
+  readonly data: readonly T[]
+  readonly nextCursor: string | null
+}
+
+/** The columns an endpoint update may change. */
+export interface EndpointChanges {
+  readonly url?: string
+  readonly description?: string
+  readonly events?: readonly string[]
+  readonly secret?: string
+  readonly previous_secret?: string | null
+  readonly previous_secret_until?: number | null
+  readonly disabled_reason?: DisableReason | null
+  readonly consecutive_failures?: number
+}
+
+/** What finishing an attempt writes to its delivery. */
+export interface DeliveryResult {
+  readonly status: 'pending' | 'succeeded' | 'failed' | 'cancelled'
+  readonly nextAttemptAt: number | null
+  readonly lastStatus: number | null
+  readonly lastError: AttemptError | null
+  readonly finishedAt: number | null
+}
+
+/**
+ * The store (see the module docs). Every method works in the current tenant (the ORM's scope and
+ * the explicit condition of the direct statements).
+ *
+ * @example
+ * const store = new WebhookStore({ tenant: () => currentTenant() })
+ * await store.findEndpoint('3')
+ */
+export class WebhookStore {
+  readonly #tenant: () => string | undefined
+
+  constructor(options: { readonly tenant: () => string | undefined }) {
+    this.#tenant = options.tenant
+  }
+
+  get #endpoints(): RowModel {
+    return rowModel(ENDPOINTS_TABLE)
+  }
+
+  get #deliveries(): RowModel {
+    return rowModel(DELIVERIES_TABLE)
+  }
+
+  get #attempts(): RowModel {
+    return rowModel(ATTEMPTS_TABLE)
+  }
+
+  /**
+   * Have the webhook tables been migrated (are they in the app's schema snapshot)?
+   *
+   * @example
+   * if (!store.installed()) throw new WebhooksError('webhooks_unavailable')
+   */
+  installed(): boolean {
+    return hasTable(this.#endpoints) && hasTable(this.#deliveries) && hasTable(this.#attempts)
+  }
+
+  /**
+   * Does the endpoints table carry a tenant column? (In a tenancy app it must: the provider
+   * refuses to serve otherwise.)
+   *
+   * @example
+   * store.tenantScoped() // true in a tenancy app migrated with tenancy on
+   */
+  tenantScoped(): boolean {
+    for (const model of [this.#endpoints, this.#deliveries, this.#attempts]) {
+      let found = false
+      for (const [, column] of model.info().columns) if (column.tenant === true) found = true
+      if (!found) return false
+    }
+    return true
+  }
+
+  /** Run `work` in one transaction on the app's connection. */
+  transaction<T>(work: () => Promise<T>): Promise<T> {
+    return this.#endpoints.transaction(work)
+  }
+
+  // ---- endpoints --------------------------------------------------------------------------
+
+  /** How many endpoints the tenant has. */
+  countEndpoints(): Promise<number> {
+    return this.#endpoints.query().count()
+  }
+
+  /** Insert an endpoint (already validated, secret already sealed). */
+  async insertEndpoint(values: {
+    readonly url: string
+    readonly description: string
+    readonly events: readonly string[]
+    readonly secret: string
+    readonly now: number
+  }): Promise<StoredEndpoint> {
+    const row = await this.#endpoints.forceCreate({
+      url: values.url,
+      description: values.description,
+      events: JSON.stringify(values.events),
+      secret: values.secret,
+      previous_secret: null,
+      previous_secret_until: null,
+      disabled_reason: null,
+      consecutive_failures: 0,
+      last_success_at: null,
+      last_failure_at: null,
+      created_at: values.now,
+      updated_at: values.now,
+    })
+    return toEndpoint(row)
+  }
+
+  /** One endpoint of the tenant, or `undefined`. */
+  async findEndpoint(id: string): Promise<StoredEndpoint | undefined> {
+    const key = idNumber(id)
+    if (key === undefined) return undefined
+    const row = await this.#endpoints.query().where('id', key).first()
+    return row === undefined ? undefined : toEndpoint(row)
+  }
+
+  /** A page of the tenant's endpoints, newest first. */
+  async pageEndpoints(cursor: string | undefined, limit: number): Promise<Page<StoredEndpoint>> {
+    let query: RowQuery = this.#endpoints.query()
+    const before = cursor === undefined ? undefined : idNumber(cursor)
+    if (before !== undefined) query = query.where('id', '<', before)
+    const rows = await query
+      .orderBy('id', 'desc')
+      .limit(limit + 1)
+      .get()
+    return page(rows, limit, toEndpoint)
+  }
+
+  /**
+   * The tenant's enabled endpoints subscribed to `event` (every enabled endpoint for the ping).
+   * Read whole and filtered here: a tenant has at most `maxPerTenant` endpoints.
+   */
+  async subscribed(event: string, limit: number): Promise<StoredEndpoint[]> {
+    const rows = await this.#endpoints
+      .query()
+      .whereNull('disabled_reason')
+      .orderBy('id', 'asc')
+      .limit(limit)
+      .get()
+    return rows.map(toEndpoint).filter((endpoint) => endpoint.events.includes(event))
+  }
+
+  /**
+   * Change an endpoint, atomically and only if it exists in the tenant (with `extra`, only while
+   * that holds too). `true` when this call changed it.
+   */
+  async updateEndpoint(
+    id: string,
+    changes: EndpointChanges,
+    now: number,
+    extra?: SqlFragment,
+  ): Promise<boolean> {
+    const key = idNumber(id)
+    if (key === undefined) return false
+    const sets = Object.entries(changes).map(([column, value]) =>
+      column === 'events'
+        ? sql`${sql.id(column)} = ${JSON.stringify(value)}`
+        : sql`${sql.id(column)} = ${value}`,
+    )
+    sets.push(sql`${sql.id('updated_at')} = ${now}`)
+    const model = this.#endpoints
+    const tenant = tenantCondition(model, this.#tenant())
+    const result = await runStatement(
+      model,
+      'webhooks: change an endpoint',
+      sql`UPDATE ${sql.id(ENDPOINTS_TABLE)} SET ${sql.join(sets, ', ')} WHERE ${tenant.where}${sql.id('id')} = ${key}${extra === undefined ? sql`` : sql` AND ${extra}`}`,
+      tenant.options,
+    )
+    return result.rowsAffected === 1
+  }
+
+  /**
+   * Disable an endpoint that is still enabled. `true` when this call disabled it (so exactly one
+   * caller emits the event and cancels the pending deliveries).
+   */
+  disableEndpoint(id: string, reason: DisableReason, now: number): Promise<boolean> {
+    return this.updateEndpoint(
+      id,
+      { disabled_reason: reason },
+      now,
+      sql`${sql.id('disabled_reason')} IS NULL`,
+    )
+  }
+
+  /** Reset the failure count after a success. */
+  async recordSuccess(id: string, now: number): Promise<void> {
+    const model = this.#endpoints
+    const tenant = tenantCondition(model, this.#tenant())
+    await runStatement(
+      model,
+      'webhooks: record a successful attempt',
+      sql`UPDATE ${sql.id(ENDPOINTS_TABLE)} SET ${sql.id('consecutive_failures')} = ${0}, ${sql.id('last_success_at')} = ${now} WHERE ${tenant.where}${sql.id('id')} = ${Number(id)}`,
+      tenant.options,
+    )
+  }
+
+  /**
+   * Count one failed attempt atomically (`consecutive_failures + 1`, so parallel failures each
+   * count) and return the new count.
+   */
+  async recordFailure(id: string, now: number): Promise<number> {
+    const model = this.#endpoints
+    const tenant = tenantCondition(model, this.#tenant())
+    await runStatement(
+      model,
+      'webhooks: record a failed attempt',
+      sql`UPDATE ${sql.id(ENDPOINTS_TABLE)} SET ${sql.id('consecutive_failures')} = ${sql.id('consecutive_failures')} + 1, ${sql.id('last_failure_at')} = ${now} WHERE ${tenant.where}${sql.id('id')} = ${Number(id)}`,
+      tenant.options,
+    )
+    return (await this.findEndpoint(id))?.consecutiveFailures ?? 0
+  }
+
+  /**
+   * Delete an endpoint with its deliveries and attempts (explicitly, not relying on the engine's
+   * foreign-key cascade). `true` when it existed.
+   */
+  async deleteEndpoint(id: string): Promise<boolean> {
+    const key = idNumber(id)
+    if (key === undefined) return false
+    return this.transaction(async () => {
+      const deliveries = this.#deliveries
+      const tenant = tenantCondition(deliveries, this.#tenant())
+      await runStatement(
+        deliveries,
+        'webhooks: delete an endpoint’s attempts',
+        sql`DELETE FROM ${sql.id(ATTEMPTS_TABLE)} WHERE ${tenant.where}${sql.id('delivery_id')} IN (SELECT ${sql.id('id')} FROM ${sql.id(DELIVERIES_TABLE)} WHERE ${tenant.where}${sql.id('endpoint_id')} = ${key})`,
+        tenant.options,
+      )
+      await runStatement(
+        deliveries,
+        'webhooks: delete an endpoint’s deliveries',
+        sql`DELETE FROM ${sql.id(DELIVERIES_TABLE)} WHERE ${tenant.where}${sql.id('endpoint_id')} = ${key}`,
+        tenant.options,
+      )
+      const result = await runStatement(
+        this.#endpoints,
+        'webhooks: delete an endpoint',
+        sql`DELETE FROM ${sql.id(ENDPOINTS_TABLE)} WHERE ${tenant.where}${sql.id('id')} = ${key}`,
+        tenant.options,
+      )
+      return result.rowsAffected === 1
+    })
+  }
+
+  // ---- deliveries -------------------------------------------------------------------------
+
+  /**
+   * Insert a pending delivery. `undefined` when this endpoint already has this message (a
+   * redelivered event): the unique `(endpoint_id, message_id)` index makes sending idempotent.
+   */
+  async insertDelivery(values: {
+    readonly endpointId: string
+    readonly event: string
+    readonly messageId: string
+    readonly payload: string
+    readonly now: number
+  }): Promise<StoredDelivery | undefined> {
+    try {
+      const row = await this.#deliveries.forceCreate({
+        endpoint_id: Number(values.endpointId),
+        event: values.event,
+        message_id: values.messageId,
+        payload: values.payload,
+        status: 'pending',
+        attempts: 0,
+        next_attempt_at: values.now,
+        claimed_until: null,
+        last_status: null,
+        last_error: null,
+        created_at: values.now,
+        finished_at: null,
+      })
+      return toDelivery(row)
+    } catch (error) {
+      if (isUniqueViolation(error)) return undefined
+      throw error
+    }
+  }
+
+  /** One delivery of the tenant, or `undefined`. */
+  async findDelivery(id: string): Promise<StoredDelivery | undefined> {
+    const key = idNumber(id)
+    if (key === undefined) return undefined
+    const row = await this.#deliveries.query().where('id', key).first()
+    return row === undefined ? undefined : toDelivery(row)
+  }
+
+  /** A page of the tenant's deliveries, newest first, with optional filters. */
+  async pageDeliveries(filters: {
+    readonly endpointId: string | undefined
+    readonly status: DeliveryStatus | undefined
+    readonly event: string | undefined
+    readonly cursor: string | undefined
+    readonly limit: number
+  }): Promise<Page<StoredDelivery>> {
+    let query: RowQuery = this.#deliveries.query()
+    if (filters.endpointId !== undefined) {
+      const endpoint = idNumber(filters.endpointId)
+      if (endpoint === undefined) return { data: [], nextCursor: null }
+      query = query.where('endpoint_id', endpoint)
+    }
+    if (filters.status !== undefined) query = query.where('status', filters.status)
+    if (filters.event !== undefined) query = query.where('event', filters.event)
+    const before = filters.cursor === undefined ? undefined : idNumber(filters.cursor)
+    if (before !== undefined) query = query.where('id', '<', before)
+    const rows = await query
+      .orderBy('id', 'desc')
+      .limit(filters.limit + 1)
+      .get()
+    return page(rows, filters.limit, toDelivery)
+  }
+
+  /** A delivery's attempts, oldest first (at most `limit`). */
+  async attemptsOf(deliveryId: string, limit: number): Promise<StoredAttempt[]> {
+    const key = idNumber(deliveryId)
+    if (key === undefined) return []
+    const rows = await this.#attempts
+      .query()
+      .where('delivery_id', key)
+      .orderBy('attempt', 'asc')
+      .limit(limit)
+      .get()
+    return rows.map(toAttempt)
+  }
+
+  /**
+   * Deliveries ready to send: pending and due, or claimed by a worker whose claim expired (it
+   * crashed or was stopped). Oldest first, at most `limit`.
+   */
+  async due(now: number, limit: number): Promise<StoredDelivery[]> {
+    const pending = await this.#deliveries
+      .query()
+      .where('status', 'pending')
+      .where('next_attempt_at', '<=', now)
+      .orderBy('id', 'asc')
+      .limit(limit)
+      .get()
+    const stale = await this.#deliveries
+      .query()
+      .where('status', 'sending')
+      .where('claimed_until', '<', now)
+      .orderBy('id', 'asc')
+      .limit(limit)
+      .get()
+    return [...pending, ...stale]
+      .map(toDelivery)
+      .sort((a, b) => Number(a.id) - Number(b.id))
+      .slice(0, limit)
+  }
+
+  /**
+   * Claim a delivery for one attempt: `pending` and due, or `sending` with an expired claim. The
+   * attempt counter moves in the same statement. The claimed attempt number, or `undefined` when
+   * someone else has it (or it is not due).
+   */
+  async claim(id: string, now: number, claimMs: number): Promise<number | undefined> {
+    const key = idNumber(id)
+    if (key === undefined) return undefined
+    const model = this.#deliveries
+    const tenant = tenantCondition(model, this.#tenant())
+    const result = await runStatement(
+      model,
+      'webhooks: claim a delivery',
+      sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${'sending'}, ${sql.id('attempts')} = ${sql.id('attempts')} + 1, ${sql.id('claimed_until')} = ${now + claimMs} WHERE ${tenant.where}${sql.id('id')} = ${key} AND ((${sql.id('status')} = ${'pending'} AND ${sql.id('next_attempt_at')} <= ${now}) OR (${sql.id('status')} = ${'sending'} AND ${sql.id('claimed_until')} < ${now}))`,
+      tenant.options,
+    )
+    if (result.rowsAffected !== 1) return undefined
+    return (await this.findDelivery(id))?.attempts
+  }
+
+  /**
+   * Write an attempt's result, only while this worker still holds the claim (`sending` with the
+   * attempt number it claimed). `true` when written.
+   */
+  async finish(id: string, attempt: number, result: DeliveryResult): Promise<boolean> {
+    const model = this.#deliveries
+    const tenant = tenantCondition(model, this.#tenant())
+    const written = await runStatement(
+      model,
+      'webhooks: finish a delivery attempt',
+      sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${result.status}, ${sql.id('next_attempt_at')} = ${result.nextAttemptAt}, ${sql.id('claimed_until')} = ${null}, ${sql.id('last_status')} = ${result.lastStatus}, ${sql.id('last_error')} = ${result.lastError}, ${sql.id('finished_at')} = ${result.finishedAt} WHERE ${tenant.where}${sql.id('id')} = ${Number(id)} AND ${sql.id('status')} = ${'sending'} AND ${sql.id('attempts')} = ${attempt}`,
+      tenant.options,
+    )
+    return written.rowsAffected === 1
+  }
+
+  /** Record one attempt (a duplicate attempt number, from a lost race, is ignored). */
+  async insertAttempt(values: {
+    readonly deliveryId: string
+    readonly attempt: number
+    readonly startedAt: number
+    readonly durationMs: number
+    readonly statusCode: number | undefined
+    readonly outcome: AttemptOutcome
+    readonly error: AttemptError | undefined
+  }): Promise<void> {
+    try {
+      await this.#attempts.forceCreate({
+        delivery_id: Number(values.deliveryId),
+        attempt: values.attempt,
+        started_at: values.startedAt,
+        duration_ms: values.durationMs,
+        status_code: values.statusCode ?? null,
+        outcome: values.outcome,
+        error: values.error ?? null,
+      })
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error
+    }
+  }
+
+  /** Cancel an endpoint's pending deliveries (it was disabled). The number cancelled. */
+  async cancelPending(endpointId: string, now: number): Promise<number> {
+    const model = this.#deliveries
+    const tenant = tenantCondition(model, this.#tenant())
+    const result = await runStatement(
+      model,
+      'webhooks: cancel pending deliveries',
+      sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${'cancelled'}, ${sql.id('finished_at')} = ${now}, ${sql.id('next_attempt_at')} = ${null} WHERE ${tenant.where}${sql.id('endpoint_id')} = ${Number(endpointId)} AND ${sql.id('status')} = ${'pending'}`,
+      tenant.options,
+    )
+    return result.rowsAffected
+  }
+
+  /**
+   * Put a failed or cancelled delivery back in the queue (a manual retry: one more attempt).
+   * `true` when this call did it.
+   */
+  async requeue(id: string, now: number): Promise<boolean> {
+    const key = idNumber(id)
+    if (key === undefined) return false
+    const model = this.#deliveries
+    const tenant = tenantCondition(model, this.#tenant())
+    const result = await runStatement(
+      model,
+      'webhooks: retry a delivery',
+      sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${'pending'}, ${sql.id('next_attempt_at')} = ${now}, ${sql.id('finished_at')} = ${null} WHERE ${tenant.where}${sql.id('id')} = ${key} AND ${sql.id('status')} IN (${'failed'}, ${'cancelled'})`,
+      tenant.options,
+    )
+    return result.rowsAffected === 1
+  }
+
+  /**
+   * Delete finished deliveries (and their attempts) that finished before `before`. The number of
+   * deliveries deleted.
+   */
+  async prune(before: number): Promise<number> {
+    return this.transaction(async () => {
+      const model = this.#deliveries
+      const tenant = tenantCondition(model, this.#tenant())
+      const finished = sql`${tenant.where}${sql.id('status')} IN (${'succeeded'}, ${'failed'}, ${'cancelled'}) AND ${sql.id('finished_at')} < ${before}`
+      await runStatement(
+        model,
+        'webhooks: prune old attempts',
+        sql`DELETE FROM ${sql.id(ATTEMPTS_TABLE)} WHERE ${tenant.where}${sql.id('delivery_id')} IN (SELECT ${sql.id('id')} FROM ${sql.id(DELIVERIES_TABLE)} WHERE ${finished})`,
+        tenant.options,
+      )
+      const result = await runStatement(
+        model,
+        'webhooks: prune old deliveries',
+        sql`DELETE FROM ${sql.id(DELIVERIES_TABLE)} WHERE ${finished}`,
+        tenant.options,
+      )
+      return result.rowsAffected
+    })
+  }
+}
+
+/** A path or cursor id as a positive integer, or `undefined` (never passed to SQL unchecked). */
+export function idNumber(value: string): number | undefined {
+  if (!/^[1-9][0-9]{0,15}$/.test(value)) return undefined
+  const n = Number(value)
+  return Number.isSafeInteger(n) ? n : undefined
+}
+
+function page<T extends { readonly id: string }>(
+  rows: readonly ModelRow[],
+  limit: number,
+  map: (row: ModelRow) => T,
+): Page<T> {
+  const data = rows.slice(0, limit).map(map)
+  const last = data.at(-1)
+  return { data, nextCursor: rows.length > limit && last !== undefined ? last.id : null }
+}
+
+function events(value: unknown): readonly string[] {
+  if (typeof value !== 'string') return []
+  try {
+    const parsed: unknown = JSON.parse(value)
+    return Array.isArray(parsed) ? parsed.filter((item) => typeof item === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+const DISABLE_REASONS = new Set<string>([
+  'failures',
+  'gone',
+  'address_blocked',
+  'secret_unreadable',
+  'manual',
+])
+
+function toEndpoint(row: ModelRow): StoredEndpoint {
+  const reason = textValue(row['disabled_reason'])
+  return {
+    id: String(row['id']),
+    url: String(row['url'] ?? ''),
+    description: String(row['description'] ?? ''),
+    events: events(row['events']),
+    secret: String(row['secret'] ?? ''),
+    previousSecret: textValue(row['previous_secret']),
+    previousSecretUntil: numberValue(row['previous_secret_until']),
+    // An unknown value (edited by hand) still counts as disabled: fail closed.
+    disabledReason:
+      reason === undefined
+        ? undefined
+        : DISABLE_REASONS.has(reason)
+          ? (reason as DisableReason)
+          : 'manual',
+    consecutiveFailures: numberValue(row['consecutive_failures']) ?? 0,
+    lastSuccessAt: numberValue(row['last_success_at']),
+    lastFailureAt: numberValue(row['last_failure_at']),
+    createdAt: numberValue(row['created_at']) ?? 0,
+    updatedAt: numberValue(row['updated_at']) ?? 0,
+  }
+}
+
+function toDelivery(row: ModelRow): StoredDelivery {
+  const status = String(row['status'] ?? 'failed')
+  return {
+    id: String(row['id']),
+    endpointId: String(row['endpoint_id']),
+    event: String(row['event'] ?? ''),
+    messageId: String(row['message_id'] ?? ''),
+    payload: String(row['payload'] ?? ''),
+    status: (DELIVERY_STATUSES as readonly string[]).includes(status)
+      ? (status as DeliveryStatus)
+      : 'failed',
+    attempts: numberValue(row['attempts']) ?? 0,
+    nextAttemptAt: numberValue(row['next_attempt_at']),
+    claimedUntil: numberValue(row['claimed_until']),
+    lastStatus: numberValue(row['last_status']),
+    lastError: textValue(row['last_error']),
+    createdAt: numberValue(row['created_at']) ?? 0,
+    finishedAt: numberValue(row['finished_at']),
+  }
+}
+
+function toAttempt(row: ModelRow): StoredAttempt {
+  return {
+    id: String(row['id']),
+    deliveryId: String(row['delivery_id']),
+    attempt: numberValue(row['attempt']) ?? 0,
+    startedAt: numberValue(row['started_at']) ?? 0,
+    durationMs: numberValue(row['duration_ms']) ?? 0,
+    statusCode: numberValue(row['status_code']),
+    outcome: row['outcome'] === 'succeeded' ? 'succeeded' : 'failed',
+    error: textValue(row['error']),
+  }
+}

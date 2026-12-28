@@ -1,0 +1,231 @@
+/**
+ * The files `node strut install:webhooks` writes into an app: `config/webhooks.ts`, the endpoint
+ * policy and the migration for the webhook tables. The app owns them afterwards (the Laravel way).
+ *
+ * The migration's file name carries a fixed timestamp, so installing twice (or in any order with
+ * other packages) never creates a second copy: the installer only writes it when it is missing.
+ *
+ * @module
+ */
+import { COLUMN_NAME } from '../names.ts'
+
+/** Where the installer writes the config file, relative to the app root. */
+export const CONFIG_PATH = 'config/webhooks.ts'
+
+/** Where the installer writes the endpoint policy. */
+export const POLICY_PATH = 'app/policies/webhook-endpoint.policy.ts'
+
+/** The migration's file name (without folder). */
+export const MIGRATION_FILE_NAME = '2026_12_28_000100_create_webhook_tables.ts'
+
+/** Where the installer writes the migration, relative to the app root. */
+export const MIGRATION_PATH: string = `database/migrations/${MIGRATION_FILE_NAME}`
+
+/**
+ * The config file's source: plain data, so it can be cached with `node strut config:cache`.
+ *
+ * @example
+ * await fs.write(CONFIG_PATH, CONFIG_SOURCE)
+ */
+export const CONFIG_SOURCE: string = `// Webhooks (@strutvane/webhooks): signed outgoing webhooks (Standard Webhooks 1.0.0) and
+// verification of incoming ones. Who may manage endpoints: app/policies/webhook-endpoint.policy.ts
+// (nobody until you say who).
+import { defineConfig } from '@strutvane/framework'
+
+export default defineConfig(() => ({
+  /**
+   * The events teams can subscribe their endpoints to. Nothing else is ever sent.
+   * - A model event (post.created) sends only the record's id, unless you list fields.
+   * - Any event your app emits on the event bus is sent when listed here; or call
+   *   webhooks().send('invoice.paid', data) yourself.
+   * For example:
+   *   'invoice.paid': { description: 'An invoice was paid', fields: ['id', 'total', 'currency'] },
+   *   'post.created': { description: 'A post was published', fields: ['id', 'title'] },
+   */
+  events: {},
+  delivery: {
+    /** The longest one attempt may take, in milliseconds. */
+    timeoutMs: 15_000,
+    /** Attempts in total before a delivery fails. */
+    maxAttempts: 10,
+    /** The largest body sent, in bytes. */
+    maxPayloadBytes: 65_536,
+  },
+  endpoints: {
+    /** The most endpoints one team may register. */
+    maxPerTenant: 25,
+    /** Failed attempts in a row before an endpoint is disabled. */
+    disableAfterFailures: 30,
+    /**
+     * Internal ranges or hosts endpoints may reach despite the SSRF guard (CIDR ranges, host
+     * names, *.domain). Empty: only public addresses. Never list a range customers control.
+     */
+    allow: [],
+  },
+  /** Hours a rotated-out secret is still sent next to the new one. */
+  secrets: { overlapHours: 24 },
+  /** Days finished deliveries are kept (webhooks:prune). */
+  retentionDays: 30,
+  /**
+   * Senders whose webhooks you receive, for verifiedWebhook('<source>', handler). Read secrets
+   * from .env, for example:
+   *   billing: { secrets: [env.string('BILLING_WEBHOOK_SECRET', '')] },
+   * (and use defineConfig((env) => ({ … })) above).
+   */
+  incoming: {},
+  path: '/api/_webhooks',
+}))
+`
+
+/**
+ * The endpoint policy's source: denies everyone until the app says who manages webhooks.
+ *
+ * @example
+ * await fs.write(POLICY_PATH, POLICY_SOURCE)
+ */
+export const POLICY_SOURCE: string = `// Who may manage the team's webhook endpoints (@strutvane/webhooks). Deny by default: nobody may,
+// until you say who. Endpoints receive your team's data, so keep this to admins.
+import type { AuthUser } from '@strutvane/framework'
+
+interface EndpointDraft {
+  readonly url: string
+  readonly description: string
+  readonly events: readonly string[]
+}
+
+export default class WebhookEndpointPolicy {
+  /** See the events, the endpoints and the delivery log. */
+  viewAny(user: AuthUser | null): boolean {
+    // For example: return user !== null && user.roles.includes('admin')
+    void user
+    return false
+  }
+
+  /** Register an endpoint (the draft has its URL and events). */
+  create(user: AuthUser | null, draft: EndpointDraft): boolean {
+    void user
+    void draft
+    return false
+  }
+
+  /** Change an endpoint, rotate its secret, ping it, retry its deliveries. */
+  update(user: AuthUser | null, endpoint: object): boolean {
+    void user
+    void endpoint
+    return false
+  }
+
+  /** Delete an endpoint and its delivery log. */
+  delete(user: AuthUser | null, endpoint: object): boolean {
+    void user
+    void endpoint
+    return false
+  }
+}
+`
+
+/**
+ * The migration's source. With tenancy on, the endpoint, delivery and attempt tables get the
+ * tenant column, so the ORM scopes them and PostgreSQL enables row-level security for them
+ * (ADR-0007), and their indexes lead with the tenant. `webhook_receipts` is global: a message id
+ * belongs to the sender, not to a team.
+ *
+ * @throws TypeError when `column` is not a lowercase column name
+ * @example
+ * await fs.write(MIGRATION_PATH, migrationSource(false))
+ */
+export function migrationSource(tenancy: boolean, column = 'tenant_id'): string {
+  if (!COLUMN_NAME.test(column))
+    throw new TypeError('The tenant column must be a lowercase column name, such as tenant_id.')
+  const tenant = tenancy ? `        t.tenant('${column}')\n` : ''
+  const lead = tenancy ? `'${column}', ` : ''
+  return `import { migration } from '@strutvane/framework/schema'
+
+// Webhooks (@strutvane/webhooks). Times are epoch milliseconds. { internal: true }: no API resource
+// and no admin screen of their own (the package serves its own).
+// - webhook_endpoints: secret and previous_secret are encrypted with the app key (never shown
+//   again after creation); an endpoint is enabled while disabled_reason is null.
+// - webhook_deliveries: one row per message and endpoint; payload is the exact body signed.
+// - webhook_attempts: one row per HTTP attempt (no response body is stored).
+// - webhook_receipts: message ids of accepted incoming webhooks (replay protection).
+export default migration({
+  up(schema) {
+    schema.create(
+      'webhook_endpoints',
+      (t) => {
+        t.id()
+${tenant}        t.string('url', 2048)
+        t.string('description', 255)
+        t.text('events')
+        t.text('secret')
+        t.text('previous_secret').nullable()
+        t.bigInteger('previous_secret_until').nullable()
+        t.string('disabled_reason', 32).nullable()
+        t.integer('consecutive_failures')
+        t.bigInteger('last_success_at').nullable()
+        t.bigInteger('last_failure_at').nullable()
+        t.bigInteger('created_at')
+        t.bigInteger('updated_at')
+        t.index([${lead}'disabled_reason'])
+      },
+      { internal: true },
+    )
+    schema.create(
+      'webhook_deliveries',
+      (t) => {
+        t.id()
+${tenant}        t.bigInteger('endpoint_id')
+        t.string('event', 128)
+        t.string('message_id', 64)
+        t.text('payload')
+        t.string('status', 16)
+        t.integer('attempts')
+        t.bigInteger('next_attempt_at').nullable()
+        t.bigInteger('claimed_until').nullable()
+        t.integer('last_status').nullable()
+        t.string('last_error', 32).nullable()
+        t.bigInteger('created_at')
+        t.bigInteger('finished_at').nullable()
+        t.unique([${lead}'endpoint_id', 'message_id'])
+        t.index([${lead}'status', 'next_attempt_at'])
+        t.index([${lead}'endpoint_id'])
+      },
+      { internal: true },
+    )
+    schema.create(
+      'webhook_attempts',
+      (t) => {
+        t.id()
+${tenant}        t.bigInteger('delivery_id')
+        t.integer('attempt')
+        t.bigInteger('started_at')
+        t.integer('duration_ms')
+        t.integer('status_code').nullable()
+        t.string('outcome', 16)
+        t.string('error', 32).nullable()
+        t.unique([${lead}'delivery_id', 'attempt'])
+      },
+      { internal: true },
+    )
+    schema.create(
+      'webhook_receipts',
+      (t) => {
+        t.id()
+        t.string('source', 64)
+        t.string('message_id', 128)
+        t.bigInteger('expires_at')
+        t.unique(['source', 'message_id'])
+        t.index(['expires_at'])
+      },
+      { internal: true, global: true },
+    )
+  },
+  down(schema) {
+    schema.dropIfExists('webhook_receipts')
+    schema.dropIfExists('webhook_attempts')
+    schema.dropIfExists('webhook_deliveries')
+    schema.dropIfExists('webhook_endpoints')
+  },
+})
+`
+}

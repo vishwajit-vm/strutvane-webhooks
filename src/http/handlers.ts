@@ -1,0 +1,211 @@
+/**
+ * The admin API's handlers (mounted under `path`, default `/api/_webhooks`, in the `api` group:
+ * sessions with CSRF for unsafe methods, or bearer tokens, and `throttle:api`).
+ *
+ * Every route answers in the same order, so its answers can't be used to probe:
+ *
+ * 1. no signed-in user: `401`;
+ * 2. tenancy on and no team: `403 webhooks_tenant_required`;
+ * 3. the policy's `viewAny` denies: `403` (before any lookup, so ids of other teams and ids that
+ *    don't exist look alike);
+ * 4. the endpoint or delivery isn't the team's: `404` (the ORM's tenant scope and, on PostgreSQL,
+ *    row-level security only find the team's own rows);
+ * 5. the ability for a change denies: `403`.
+ *
+ * An unexpected error is logged by name and code (never its message, which may quote data) and
+ * answers `503 webhooks_unavailable`.
+ *
+ * @module
+ */
+import type { AuthUser, HttpContext, PolicyRegistry } from '@strutvane/framework'
+import type { ListResult, Logger } from '@strutvane/framework/contracts'
+import { currentTenant } from '@strutvane/framework/database'
+import { errorFields, invalid, issue, isTenantRequired, isWebhooksError } from '../errors.ts'
+import { checkCreate, checkUpdate } from '../input.ts'
+import { may } from '../policy.ts'
+import type { WebhookService } from '../service.ts'
+import { isPlainObject } from '../settings.ts'
+import { parseDeliveriesQuery, parseEndpointsQuery, parseNoQuery } from './query.ts'
+import { json, problem, problemFrom } from './respond.ts'
+
+/** What the handlers are built from. */
+export interface HandlerOptions {
+  readonly service: () => WebhookService
+  readonly policies: () => PolicyRegistry
+  readonly logger: Logger
+  readonly tenancy: boolean
+}
+
+/**
+ * The handlers, one per route.
+ *
+ * @example
+ * router.get('/endpoints', (ctx) => handlers.listEndpoints(ctx))
+ */
+export interface WebhookHandlers {
+  events(ctx: HttpContext): Promise<Response>
+  listEndpoints(ctx: HttpContext): Promise<Response>
+  createEndpoint(ctx: HttpContext): Promise<Response>
+  showEndpoint(ctx: HttpContext): Promise<Response>
+  updateEndpoint(ctx: HttpContext): Promise<Response>
+  deleteEndpoint(ctx: HttpContext): Promise<Response>
+  rotateSecret(ctx: HttpContext): Promise<Response>
+  ping(ctx: HttpContext): Promise<Response>
+  listDeliveries(ctx: HttpContext): Promise<Response>
+  showDelivery(ctx: HttpContext): Promise<Response>
+  retryDelivery(ctx: HttpContext): Promise<Response>
+}
+
+/**
+ * Build the handlers (see the module docs).
+ *
+ * @example
+ * const handlers = createHandlers({ service, policies, logger, tenancy })
+ */
+export function createHandlers(options: HandlerOptions): WebhookHandlers {
+  const serve = async (
+    ctx: HttpContext,
+    work: (user: AuthUser, registry: PolicyRegistry, service: WebhookService) => Promise<Response>,
+  ): Promise<Response> => {
+    try {
+      if (ctx.user === null) return problem('webhooks_unauthenticated')
+      if (options.tenancy && currentTenant() === undefined)
+        return problem('webhooks_tenant_required')
+      const registry = options.policies()
+      if (!(await may(registry, 'viewAny', ctx.user, {}))) return problem('webhooks_forbidden')
+      return await work(ctx.user, registry, options.service())
+    } catch (error) {
+      if (isWebhooksError(error)) return problemFrom(error)
+      if (isTenantRequired(error)) return problem('webhooks_tenant_required')
+      if (isRequestError(error)) throw error
+      options.logger.warn('webhooks: a request failed', errorFields(error))
+      return problem('webhooks_unavailable')
+    }
+  }
+
+  /** The endpoint in the URL (the team's own), or the same 404 for every other reason. */
+  const endpointOf = async (ctx: HttpContext, service: WebhookService) => {
+    const found = await service.findEndpoint(ctx.param('id'))
+    if (found === undefined) return undefined
+    return found
+  }
+
+  const objectBody = async (ctx: HttpContext): Promise<Readonly<Record<string, unknown>>> => {
+    const body: unknown = await ctx.body()
+    if (!isPlainObject(body)) throw invalid([issue([], 'invalid_type', {}, 'request body')])
+    return body
+  }
+
+  return {
+    events: (ctx) =>
+      serve(ctx, async (_user, _registry, service) => {
+        parseNoQuery(ctx.query)
+        return json(200, { data: service.catalogue() })
+      }),
+    listEndpoints: (ctx) =>
+      serve(ctx, async (_user, _registry, service) => {
+        const query = parseEndpointsQuery(ctx.query)
+        return json(
+          200,
+          listResult(await service.listEndpoints(query.cursor, query.limit), query.limit),
+        )
+      }),
+    createEndpoint: (ctx) =>
+      serve(ctx, async (user, registry, service) => {
+        parseNoQuery(ctx.query)
+        // The policy sees the would-be endpoint (its URL and events), so the body is checked first.
+        const draft = checkCreate(await objectBody(ctx), service.settings)
+        if (!(await may(registry, 'create', user, draft))) return problem('webhooks_forbidden')
+        const created = await service.createEndpoint(draft)
+        return json(201, { data: created.endpoint, secret: created.secret })
+      }),
+    showEndpoint: (ctx) =>
+      serve(ctx, async (_user, _registry, service) => {
+        parseNoQuery(ctx.query)
+        const endpoint = await endpointOf(ctx, service)
+        if (endpoint === undefined) return problem('webhooks_not_found')
+        return json(200, { data: endpoint })
+      }),
+    updateEndpoint: (ctx) =>
+      serve(ctx, async (user, registry, service) => {
+        parseNoQuery(ctx.query)
+        const endpoint = await endpointOf(ctx, service)
+        if (endpoint === undefined) return problem('webhooks_not_found')
+        if (!(await may(registry, 'update', user, endpoint))) return problem('webhooks_forbidden')
+        const patch = checkUpdate(await objectBody(ctx), service.settings)
+        return json(200, { data: await service.updateEndpoint(endpoint.id, patch) })
+      }),
+    deleteEndpoint: (ctx) =>
+      serve(ctx, async (user, registry, service) => {
+        parseNoQuery(ctx.query)
+        const endpoint = await endpointOf(ctx, service)
+        if (endpoint === undefined) return problem('webhooks_not_found')
+        if (!(await may(registry, 'delete', user, endpoint))) return problem('webhooks_forbidden')
+        await service.deleteEndpoint(endpoint.id)
+        return json(204, null)
+      }),
+    rotateSecret: (ctx) =>
+      serve(ctx, async (user, registry, service) => {
+        parseNoQuery(ctx.query)
+        const endpoint = await endpointOf(ctx, service)
+        if (endpoint === undefined) return problem('webhooks_not_found')
+        if (!(await may(registry, 'update', user, endpoint))) return problem('webhooks_forbidden')
+        const rotated = await service.rotateSecret(endpoint.id)
+        return json(200, { data: rotated.endpoint, secret: rotated.secret })
+      }),
+    ping: (ctx) =>
+      serve(ctx, async (user, registry, service) => {
+        parseNoQuery(ctx.query)
+        const endpoint = await endpointOf(ctx, service)
+        if (endpoint === undefined) return problem('webhooks_not_found')
+        if (!(await may(registry, 'update', user, endpoint))) return problem('webhooks_forbidden')
+        return json(202, { data: await service.ping(endpoint.id) })
+      }),
+    listDeliveries: (ctx) =>
+      serve(ctx, async (_user, _registry, service) => {
+        const query = parseDeliveriesQuery(ctx.query)
+        return json(200, listResult(await service.listDeliveries(query), query.limit))
+      }),
+    showDelivery: (ctx) =>
+      serve(ctx, async (_user, _registry, service) => {
+        parseNoQuery(ctx.query)
+        const delivery = await service.findDelivery(ctx.param('id'))
+        if (delivery === undefined) return problem('webhooks_not_found')
+        return json(200, { data: delivery })
+      }),
+    retryDelivery: (ctx) =>
+      serve(ctx, async (user, registry, service) => {
+        parseNoQuery(ctx.query)
+        const delivery = await service.findDelivery(ctx.param('id'))
+        if (delivery === undefined) return problem('webhooks_not_found')
+        const endpoint = await service.findEndpoint(delivery.endpointId)
+        if (endpoint === undefined) return problem('webhooks_not_found')
+        if (!(await may(registry, 'update', user, endpoint))) return problem('webhooks_forbidden')
+        return json(202, { data: await service.retryDelivery(delivery.id) })
+      }),
+  }
+}
+
+/** The framework's list shape (RFC-0016 §3.5), which the admin screens read. */
+function listResult<T>(
+  page: { readonly data: readonly T[]; readonly nextCursor: string | null },
+  limit: number,
+): ListResult<T> {
+  return {
+    data: page.data,
+    meta: {
+      page: {
+        size: limit,
+        hasMore: page.nextCursor !== null,
+        ...(page.nextCursor === null ? {} : { nextCursor: page.nextCursor }),
+      },
+    },
+  }
+}
+
+/** A 4xx the framework raised about the request itself (415, 413, malformed JSON). */
+function isRequestError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const status = (error as { readonly status?: unknown }).status
+  return typeof status === 'number' && status >= 400 && status < 500
+}

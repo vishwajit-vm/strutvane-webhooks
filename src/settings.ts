@@ -1,0 +1,387 @@
+/**
+ * `config/webhooks.ts`, validated once at boot.
+ *
+ * Unknown keys are refused (a typo such as `event` for `events` must not silently send nothing, or
+ * `allowHtp` silently keep a guard off), and so is every value outside its documented shape: a
+ * wrong webhooks setup is a boot error that names the setting, never a quiet hole.
+ *
+ * @module
+ */
+import { configError } from './errors.ts'
+import {
+  EVENT_NAME,
+  hasControlCharacters,
+  isEventName,
+  isOwnEvent,
+  PING_EVENT,
+  SOURCE_NAME,
+} from './names.ts'
+import { isSecret } from './signature.ts'
+
+/** The config key (`config/webhooks.ts`). */
+export const CONFIG_KEY = 'webhooks'
+
+/** The default API path. Its last segment starts with `_` so it never meets a resource route. */
+export const DEFAULT_PATH = '/api/_webhooks'
+
+/**
+ * The default retry delays in seconds: the Standard Webhooks specification's example schedule
+ * (5 s, 5 min, 30 min, 2 h, 5 h, 10 h, 14 h, 20 h, 24 h), about three days in total.
+ */
+export const DEFAULT_BACKOFF: readonly number[] = Object.freeze([
+  5, 300, 1800, 7200, 18000, 36000, 50400, 72000, 86400,
+])
+
+/**
+ * One event of the catalogue, resolved.
+ *
+ * @example
+ * const paid: EventSettings = { name: 'invoice.paid', description: 'An invoice was paid', fields: undefined, listen: true }
+ */
+export interface EventSettings {
+  readonly name: string
+  readonly description: string
+  /** Top-level payload keys (or a model event's record keys) that go out; `undefined`: see RFC §3. */
+  readonly fields: readonly string[] | undefined
+  /** Subscribe to this name on the app's event bus. */
+  readonly listen: boolean
+}
+
+/**
+ * One incoming source, resolved.
+ *
+ * @example
+ * const billing: IncomingSettings = { secrets: ['whsec_…'], toleranceSeconds: 300, maxBytes: 1_048_576 }
+ */
+export interface IncomingSettings {
+  readonly secrets: readonly string[]
+  readonly toleranceSeconds: number
+  readonly maxBytes: number
+}
+
+/**
+ * The resolved settings.
+ *
+ * @example
+ * resolveSettings({ events: { 'invoice.paid': {} } }).delivery.maxAttempts // 10
+ */
+export interface WebhooksSettings {
+  readonly events: Readonly<Record<string, EventSettings>>
+  readonly path: string
+  readonly routes: boolean
+  readonly delivery: {
+    readonly timeoutMs: number
+    readonly maxAttempts: number
+    readonly backoff: readonly number[]
+    readonly maxPayloadBytes: number
+    readonly maxResponseBytes: number
+    readonly connection: string | undefined
+    readonly queue: string
+  }
+  readonly endpoints: {
+    readonly maxPerTenant: number
+    readonly disableAfterFailures: number
+    readonly allowHttp: boolean
+    readonly allowIpLiterals: boolean
+    readonly allow: readonly string[]
+  }
+  readonly secrets: { readonly overlapHours: number }
+  readonly retentionDays: number
+  readonly incoming: Readonly<Record<string, IncomingSettings>>
+}
+
+const KNOWN_KEYS = [
+  'events',
+  'path',
+  'routes',
+  'delivery',
+  'endpoints',
+  'secrets',
+  'retentionDays',
+  'incoming',
+] as const
+const EVENT_KEYS = ['description', 'fields', 'listen'] as const
+const DELIVERY_KEYS = [
+  'timeoutMs',
+  'maxAttempts',
+  'backoff',
+  'maxPayloadBytes',
+  'maxResponseBytes',
+  'connection',
+  'queue',
+] as const
+const ENDPOINT_KEYS = [
+  'maxPerTenant',
+  'disableAfterFailures',
+  'allowHttp',
+  'allowIpLiterals',
+  'allow',
+] as const
+const INCOMING_KEYS = ['secrets', 'toleranceSeconds', 'maxBytes'] as const
+const FIELD = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
+const QUEUE_NAME = /^[A-Za-z0-9_.-]{1,64}$/
+const ALLOW_ENTRY = /^[A-Za-z0-9*.:/_-]{1,255}$/
+
+/** The largest catalogue accepted. */
+export const MAX_EVENTS = 500
+
+/**
+ * Validate `config/webhooks.ts` (or nothing: every value has a default).
+ *
+ * @throws WebhooksError `webhooks_invalid_config`, naming the setting
+ * @example
+ * resolveSettings({ events: { 'invoice.paid': { description: 'An invoice was paid' } } })
+ */
+export function resolveSettings(input: unknown): WebhooksSettings {
+  const raw = input ?? {}
+  if (!isPlainObject(raw)) throw configError('(root)', 'an object')
+  known(raw, KNOWN_KEYS, '')
+  const delivery = section(raw['delivery'], 'delivery', DELIVERY_KEYS)
+  const endpoints = section(raw['endpoints'], 'endpoints', ENDPOINT_KEYS)
+  const secrets = section(raw['secrets'], 'secrets', ['overlapHours'] as const)
+  return Object.freeze({
+    events: events(raw['events']),
+    path: path(raw['path']),
+    routes: bool(raw['routes'], 'routes', true),
+    delivery: Object.freeze({
+      timeoutMs: int(delivery['timeoutMs'], 'delivery.timeoutMs', 1000, 60_000, 15_000),
+      maxAttempts: int(delivery['maxAttempts'], 'delivery.maxAttempts', 1, 50, 10),
+      backoff: backoff(delivery['backoff']),
+      maxPayloadBytes: int(
+        delivery['maxPayloadBytes'],
+        'delivery.maxPayloadBytes',
+        1024,
+        1_048_576,
+        65_536,
+      ),
+      maxResponseBytes: int(
+        delivery['maxResponseBytes'],
+        'delivery.maxResponseBytes',
+        1024,
+        1_048_576,
+        65_536,
+      ),
+      connection: optionalName(delivery['connection'], 'delivery.connection'),
+      queue: optionalName(delivery['queue'], 'delivery.queue') ?? 'default',
+    }),
+    endpoints: Object.freeze({
+      maxPerTenant: int(endpoints['maxPerTenant'], 'endpoints.maxPerTenant', 1, 1000, 25),
+      disableAfterFailures: int(
+        endpoints['disableAfterFailures'],
+        'endpoints.disableAfterFailures',
+        1,
+        1000,
+        30,
+      ),
+      allowHttp: bool(endpoints['allowHttp'], 'endpoints.allowHttp', false),
+      allowIpLiterals: bool(endpoints['allowIpLiterals'], 'endpoints.allowIpLiterals', false),
+      allow: allowList(endpoints['allow']),
+    }),
+    secrets: Object.freeze({
+      overlapHours: int(secrets['overlapHours'], 'secrets.overlapHours', 0, 168, 24),
+    }),
+    retentionDays: int(raw['retentionDays'], 'retentionDays', 1, 3650, 30),
+    incoming: incoming(raw['incoming']),
+  })
+}
+
+function events(raw: unknown): Readonly<Record<string, EventSettings>> {
+  if (raw === undefined) return Object.freeze({})
+  if (!isPlainObject(raw))
+    throw configError('events', "an object of event names, such as { 'invoice.paid': {} }")
+  const entries = Object.entries(raw)
+  if (entries.length > MAX_EVENTS) throw configError('events', `at most ${MAX_EVENTS} events`)
+  const out: Record<string, EventSettings> = Object.create(null) as Record<string, EventSettings>
+  for (const [name, value] of entries) {
+    const where = `events.${name.slice(0, 64)}`
+    if (!isEventName(name))
+      throw configError(where, `named like invoice.paid (${EVENT_NAME.source}, ≤ 128 characters)`)
+    if (name === PING_EVENT) throw configError(where, 'another name (webhook.ping is built in)')
+    if (isOwnEvent(name))
+      throw configError(
+        where,
+        'an event of your app (webhook_* and webhooks.* are raised by this package and would loop)',
+      )
+    const entry = value ?? {}
+    if (!isPlainObject(entry))
+      throw configError(where, "an object, such as {} or { fields: ['id'] }")
+    known(entry, EVENT_KEYS, `${where}.`)
+    const description = entry['description'] ?? ''
+    if (
+      typeof description !== 'string' ||
+      description.length > 200 ||
+      hasControlCharacters(description)
+    )
+      throw configError(`${where}.description`, 'plain text of at most 200 characters')
+    const fields = entry['fields']
+    if (
+      fields !== undefined &&
+      (!Array.isArray(fields) ||
+        fields.length === 0 ||
+        fields.length > 100 ||
+        !fields.every(
+          (field) => typeof field === 'string' && FIELD.test(field) && !isProtoKey(field),
+        ))
+    )
+      throw configError(`${where}.fields`, 'a non-empty list of at most 100 field names')
+    out[name] = Object.freeze({
+      name,
+      description,
+      fields: fields === undefined ? undefined : Object.freeze([...new Set(fields as string[])]),
+      listen: bool(entry['listen'], `${where}.listen`, true),
+    })
+  }
+  return Object.freeze(out)
+}
+
+function incoming(raw: unknown): Readonly<Record<string, IncomingSettings>> {
+  if (raw === undefined) return Object.freeze({})
+  if (!isPlainObject(raw))
+    throw configError('incoming', 'an object of sources, such as { billing: { secrets: [...] } }')
+  const out: Record<string, IncomingSettings> = Object.create(null) as Record<
+    string,
+    IncomingSettings
+  >
+  for (const [name, value] of Object.entries(raw)) {
+    const where = `incoming.${name.slice(0, 64)}`
+    if (!SOURCE_NAME.test(name))
+      throw configError(where, 'named with lowercase letters, digits, _ and -')
+    if (!isPlainObject(value)) throw configError(where, 'an object with secrets')
+    known(value, INCOMING_KEYS, `${where}.`)
+    out[name] = Object.freeze({
+      secrets: incomingSecrets(value['secrets'], `${where}.secrets`),
+      toleranceSeconds: int(value['toleranceSeconds'], `${where}.toleranceSeconds`, 1, 3600, 300),
+      maxBytes: int(value['maxBytes'], `${where}.maxBytes`, 1024, 10_485_760, 1_048_576),
+    })
+  }
+  return Object.freeze(out)
+}
+
+/**
+ * Check a list of incoming secrets (`whsec_` + base64 of 24–64 bytes, 1 to 5 of them). An empty
+ * value (an unset `.env` key) is refused: a source without a secret would accept nothing, and
+ * saying so at boot beats every request failing.
+ *
+ * @throws WebhooksError `webhooks_invalid_config`
+ * @example
+ * incomingSecrets(['whsec_…'], 'incoming.billing.secrets')
+ */
+export function incomingSecrets(raw: unknown, where: string): readonly string[] {
+  if (
+    !Array.isArray(raw) ||
+    raw.length === 0 ||
+    raw.length > 5 ||
+    !raw.every((secret) => isSecret(secret))
+  )
+    throw configError(
+      where,
+      '1 to 5 secrets, each whsec_ + base64 of 24 to 64 bytes (is the .env key set?)',
+    )
+  return Object.freeze([...(raw as string[])])
+}
+
+function backoff(raw: unknown): readonly number[] {
+  if (raw === undefined) return DEFAULT_BACKOFF
+  if (
+    !Array.isArray(raw) ||
+    raw.length === 0 ||
+    raw.length > 20 ||
+    !raw.every(
+      (value) =>
+        typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 604_800,
+    )
+  )
+    throw configError('delivery.backoff', '1 to 20 whole numbers of seconds, each from 1 to 604800')
+  return Object.freeze([...(raw as number[])])
+}
+
+function allowList(raw: unknown): readonly string[] {
+  if (raw === undefined) return Object.freeze([])
+  if (
+    !Array.isArray(raw) ||
+    raw.length > 50 ||
+    !raw.every(
+      (value) => typeof value === 'string' && ALLOW_ENTRY.test(value) && value.trim() !== '*',
+    )
+  )
+    throw configError(
+      'endpoints.allow',
+      'a list of at most 50 CIDR ranges or host names (never "*" alone)',
+    )
+  return Object.freeze([...(raw as string[])])
+}
+
+function path(raw: unknown): string {
+  if (raw === undefined) return DEFAULT_PATH
+  if (typeof raw !== 'string' || !/^(?:\/[A-Za-z0-9_-]{1,50}){1,5}$/.test(raw))
+    throw configError(
+      'path',
+      `a path such as ${DEFAULT_PATH} (segments of letters, digits, _ and -)`,
+    )
+  if (!(raw.split('/').at(-1) ?? '').startsWith('_'))
+    throw configError(
+      'path',
+      `a path whose last segment starts with _ (such as ${DEFAULT_PATH}), so it never shadows a resource route`,
+    )
+  return raw
+}
+
+function section<const K extends readonly string[]>(
+  raw: unknown,
+  name: string,
+  keys: K,
+): Readonly<Record<string, unknown>> {
+  if (raw === undefined) return {}
+  if (!isPlainObject(raw)) throw configError(name, 'an object')
+  known(raw, keys, `${name}.`)
+  return raw
+}
+
+function known(
+  raw: Readonly<Record<string, unknown>>,
+  keys: readonly string[],
+  prefix: string,
+): void {
+  for (const key of Object.keys(raw))
+    if (!keys.includes(key))
+      throw configError(
+        `${prefix}${key.slice(0, 64)}`,
+        `one of the known settings (${keys.join(', ')})`,
+      )
+}
+
+function int(raw: unknown, name: string, min: number, max: number, fallback: number): number {
+  if (raw === undefined) return fallback
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < min || raw > max)
+    throw configError(name, `a whole number from ${min} to ${max}`)
+  return raw
+}
+
+function bool(raw: unknown, name: string, fallback: boolean): boolean {
+  if (raw === undefined) return fallback
+  if (typeof raw !== 'boolean') throw configError(name, 'true or false')
+  return raw
+}
+
+function optionalName(raw: unknown, name: string): string | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'string' || !QUEUE_NAME.test(raw))
+    throw configError(name, 'a name of letters, digits, _, . and -')
+  return raw
+}
+
+function isProtoKey(key: string): boolean {
+  return key === '__proto__' || key === 'constructor' || key === 'prototype'
+}
+
+/**
+ * Is `value` a plain object (not an array, class instance or null)?
+ *
+ * @example
+ * isPlainObject({}) // true
+ */
+export function isPlainObject(value: unknown): value is Readonly<Record<string, unknown>> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const proto: unknown = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}

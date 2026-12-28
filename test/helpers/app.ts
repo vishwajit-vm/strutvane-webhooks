@@ -151,8 +151,11 @@ export const endpointPolicy: {
   update(user: AuthUser | null): boolean
   delete(user: AuthUser | null): boolean
 } = {
-  viewAny: (user) =>
-    rolesOf(user).includes('webhook-admin') || rolesOf(user).includes('webhook-viewer'),
+  viewAny: (user) => {
+    // A policy bug: denied, never allowed (only a literal true allows).
+    if (rolesOf(user).includes('boom')) throw new Error('policy bug')
+    return rolesOf(user).includes('webhook-admin') || rolesOf(user).includes('webhook-viewer')
+  },
   create: (user, draft) => rolesOf(user).includes('webhook-admin') && !draft.url.includes('denied'),
   update: (user) => rolesOf(user).includes('webhook-admin'),
   delete: (user) => rolesOf(user).includes('webhook-admin'),

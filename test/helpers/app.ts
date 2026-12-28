@@ -233,6 +233,8 @@ export interface WebhooksAppOptions {
   readonly skipMigrations?: boolean
   /** Extra app routes under `/api` (the incoming-webhook suites add theirs here). */
   readonly routes?: Parameters<Application['addRoutes']>[0]
+  /** Other config files (`config/<key>.ts`), as plain data: `{ queue: { default: 'memory' } }`. */
+  readonly config?: Readonly<Record<string, Readonly<Record<string, unknown>>>>
 }
 
 export interface WebhooksApp {
@@ -348,6 +350,12 @@ export async function webhooksApp(options: WebhooksAppOptions = {}): Promise<Web
       })),
       tenancy: defineConfig(() => ({ enabled: tenancy, column: 'tenant_id' })),
       ...(settings === null ? {} : { webhooks: defineConfig(() => settings) }),
+      ...Object.fromEntries(
+        Object.entries(options.config ?? {}).map(([key, value]) => [
+          key,
+          defineConfig(() => value),
+        ]),
+      ),
     })
     .withProviders([WebhooksServiceProvider, TestProvider])
     .create()

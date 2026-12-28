@@ -36,11 +36,19 @@ export default defineConfig(() => ({
   /**
    * The events teams can subscribe their endpoints to. Nothing else is ever sent.
    * - A model event (post.created) sends only the record's id, unless you list fields.
-   * - Any event your app emits on the event bus is sent when listed here; or call
-   *   webhooks().send('invoice.paid', data) yourself.
+   * - Guaranteed delivery: call webhooks().send('invoice.paid', data, { idempotencyKey })
+   *   inside the transaction that makes the change. Listed events emitted on the event bus
+   *   are also sent by themselves, but at most once (an event is lost if the process dies
+   *   right after it was emitted), until the framework's outbox ships.
+   * - A subscription sends every listed field of every such event in the team, for as long
+   *   as the endpoint exists: give events whose data some members may not read a permission
+   *   (only members your PermissionProvider grants it may subscribe to them).
+   * - Bus events reach a team only with { tenantId } on the emit; tenant: 'context' also
+   *   takes the tenant the emitting code runs in.
    * For example:
    *   'invoice.paid': { description: 'An invoice was paid', fields: ['id', 'total', 'currency'] },
    *   'post.created': { description: 'A post was published', fields: ['id', 'title'] },
+   *   'payroll.run': { fields: ['id', 'total'], permission: 'payroll.view' },
    */
   events: {},
   delivery: {
@@ -53,10 +61,18 @@ export default defineConfig(() => ({
     /** The most of a receiver's response read (then thrown away), in bytes (1 KiB to 4 MiB). */
     maxResponseBytes: 1_048_576,
     /**
+     * The queue the delivery jobs go to: their own, so slow receivers hold only the workers
+     * you run for it (node strut queue:work --queue=webhooks). A job holds only the delivery
+     * id and the team, never the body, the URL or the secret. Optionally a connection too.
+     */
+    queue: 'webhooks',
+    // connection: 'database',
+    /**
      * Attempts one team may have in flight at once (0: no limit; default 10 with tenancy, no
      * limit without). Over it, deliveries wait instead of holding more queue workers, so a
-     * team's slow receivers can't hold up everyone else's webhooks. Approximate under heavy
-     * concurrency on PostgreSQL (a burst can briefly pass it by a few attempts).
+     * team's slow receivers can't hold up everyone else's webhooks: a burst queues jobs only
+     * for the free slots, and the rest are handed on as attempts finish. Approximate under
+     * heavy concurrency on PostgreSQL (a burst can briefly pass it by a few attempts).
      */
     // maxInFlightPerTenant: 10,
   },
@@ -127,6 +143,11 @@ export default class WebhookEndpointPolicy {
   /**
    * Register an endpoint (the draft has its URL and events). Also asked when an update changes
    * the URL or the events, with the endpoint as it would become, so rules written here hold.
+   *
+   * This is a tenant-wide data-export power: a subscription sends every listed field of every
+   * row the event carries in the team, for as long as the endpoint exists, whatever its creator
+   * may later lose. Give events whose data some members may not read a permission in
+   * config/webhooks.ts (events.<name>.permission): subscribing to them then also needs it.
    */
   create(user: AuthUser | null, draft: EndpointDraft): boolean {
     void user

@@ -99,7 +99,11 @@ export const LISTENER_BUDGET_MS = 50
  */
 export interface WebhookBus {
   on(type: string, listener: (event: DomainEvent) => void | Promise<void>): () => void
-  emit(type: string, payload: unknown, options?: { readonly tenantId?: string }): Promise<unknown>
+  emit(
+    type: string,
+    payload: unknown,
+    options?: { readonly tenantId?: string; readonly idempotencyKey?: string },
+  ): Promise<unknown>
 }
 
 /**

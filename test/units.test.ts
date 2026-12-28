@@ -18,6 +18,7 @@ import {
   hasControlCharacters,
   isEventName,
   isOwnEvent,
+  isTenantId,
   MESSAGE_ID,
   messageIdFor,
 } from '../src/names.ts'
@@ -157,6 +158,14 @@ describe('names', () => {
     expect(hashed).toMatch(MESSAGE_ID)
     expect(messageIdFor('order-17')).toBe(hashed)
     expect(messageIdFor('order-18')).not.toBe(hashed)
+    // Only a canonical UUID keeps its hex; 32 hex digits in another shape are hashed.
+    const bare = '0193b2a4c0de7000800000000000000a'
+    expect(messageIdFor(bare)).not.toBe(`msg_${bare}`)
+    expect(messageIdFor(bare)).toMatch(MESSAGE_ID)
+    expect(messageIdFor('0193b2a4c0de-7000-8000-0000-00000000000a')).not.toBe(`msg_${bare}`)
+    expect(isTenantId('0193B2A4-C0DE-7000-8000-00000000000A')).toBe(true)
+    expect(isTenantId('acme')).toBe(false)
+    expect(isTenantId(7)).toBe(false)
   })
 
   it('accepts only narrow event names and spots the package’s own events', () => {
@@ -323,6 +332,22 @@ describe('payloads', () => {
     expect(isModelPayload(model)).toBe(true)
     expect(dataFor(event(['id', 'title', 'missing']), model)).toEqual({ id: 3, title: 'Hi' })
     expect(dataFor(event(), model)).toEqual({ id: 3 })
+  })
+
+  it('adds changed (narrowed to fields) and soft to a model event, and checks their types', () => {
+    const updated = { ...model, changed: ['title', 'password'] }
+    expect(dataFor(event(['id', 'title']), updated)).toEqual({
+      id: 3,
+      title: 'Hi',
+      changed: ['title'],
+    })
+    expect(dataFor(event(['id']), { ...model, soft: true })).toEqual({ id: 3, soft: true })
+    expect(dataFor(event(), updated)).toEqual({ id: 3 })
+    // Not a model event: no model name, or metadata of the wrong type (sent as a custom payload).
+    expect(isModelPayload({ table: 'posts', key: 3, record: {} })).toBe(false)
+    expect(isModelPayload({ ...model, changed: 'title' })).toBe(false)
+    expect(isModelPayload({ ...model, changed: [1] })).toBe(false)
+    expect(isModelPayload({ ...model, soft: 'yes' })).toBe(false)
   })
 
   it('narrows a custom payload to its fields, or sends it as is', () => {

@@ -14,9 +14,10 @@ Signed outgoing webhooks and verified incoming webhooks for [Strutvane](https://
 
 - **Endpoints per team.** Each team (tenant) registers HTTPS endpoints and subscribes them to events from a catalogue you define in `config/webhooks.ts`. Nothing outside the catalogue is ever sent.
 - **Signed requests.** Every request carries `webhook-id`, `webhook-timestamp` and `webhook-signature` (`v1,` HMAC-SHA256 over `id.timestamp.body`), so receivers can use any Standard Webhooks library.
-- **Delivery through the queue.** Retries back off (5 s, 5 min, 30 min, 2 h, 5 h, 10 h, 14 h, 20 h, 24 h, with jitter), honour `Retry-After` on 429/503, stop after `maxAttempts`, and every attempt is logged (status, duration, error code; never the response body).
-- **Endpoints switch themselves off** after `410 Gone`, after too many failures in a row, or when the address turns out to be internal. An event `webhooks.endpoint.disabled` is emitted.
-- **Secret rotation with overlap.** The old secret is still sent next to the new one for `overlapHours` (default 24), so receivers can switch without dropping a message. Secrets are stored encrypted with the app key and shown only once.
+- **Delivery through the queue.** Retries back off (5 s, 5 min, 30 min, 2 h, 5 h, 10 h, 14 h, 20 h, 24 h, with jitter), honour `Retry-After` on 429/502/503/504, stop after `maxAttempts`, and every attempt is logged (status, duration, error code; never the response body). A `3xx` is a retried failure, never followed: with a `Location` header the attempt records `too_many_redirects` and no status code, without one `http_status` with the code. A manual retry (`POST …/deliveries/{id}/retry`) gives a failed or cancelled delivery a new series of `maxAttempts`, due at once (attempt numbers continue, the backoff starts over).
+- **Endpoints switch themselves off** after `410 Gone`, when the address turns out to be internal, or after `endpoints.disableAfterFailures` failures in a row (30) **once** `endpoints.disableAfterHours` (24) have also passed since the last success (or since it was registered), so a short outage at a busy endpoint never disables it. An event `webhooks.endpoint.disabled` is emitted.
+- **Secret rotation with overlap.** The old secret is still sent next to the new one for `overlapHours` (default 24), so receivers can switch without dropping a message; `POST …/rotate` with `{ "keepPrevious": false }` revokes it at once (a leaked secret). Secrets are stored encrypted with the app key, bound to their endpoint (a sealed value copied to another row doesn't open there), and shown only once. After an `APP_KEY` rotation, run `node strut webhooks:reseal`.
+- **Audit log.** Creating, rotating, deleting, changing the URL or events, and enabling or disabling an endpoint each log one line (`webhooks: audit`, `action`, the endpoint's uuid, the actor's id, the team), never the URL or a secret.
 - **SSRF guard.** URLs must be HTTPS on an allowed port, without credentials or IP literals, with a host name of at least two labels. At every attempt the host is resolved again and private, loopback, link-local, metadata and CGNAT addresses are refused (the framework's `HttpClient`, with the address pinned), plus Azure's host agent address and the app's own host. Redirects are never followed; responses are capped in size and the whole attempt in time. Deliveries use the package's own client (`WebhookHttpClientToken`), never the app's `HttpClientToken`, so hosts the app allows for its own integrations stay out of reach of teams' endpoints. See [SSRF protection](#ssrf-protection).
 - **Incoming verification.** `verifiedWebhook('billing', handler)` checks the signature in constant time, the timestamp tolerance (5 minutes) and the body size, and refuses replays of a message id.
 - **Admin API and screens.** `/api/_webhooks/*` (endpoints, deliveries, events, rotate, ping, retry) and two screens for `@strutvane/ui`.
@@ -110,6 +111,7 @@ A client you bind to `WebhookHttpClientToken` keeps its own resolver: the packag
 | `endpoints.allow` | `[]` | CIDR ranges or host names (`*.example.com` for subdomains) deliveries may reach despite the guard, including your app's own host. **Every team's endpoints can reach what is listed**: list only receivers meant for all of them. |
 | `delivery.timeoutMs` | `15000` | The whole attempt, DNS included (1,000–60,000). |
 | `delivery.maxResponseBytes` | `1048576` (1 MiB) | The most of a response read, then thrown away (1 KiB–4 MiB). A larger response, even a `2xx`, is a retried failure. |
+| `endpoints.disableAfterFailures`, `endpoints.disableAfterHours` | `30`, `24` | An endpoint is disabled when both hold: that many failed attempts in a row, and that many hours (1–720) since its last success or registration. |
 
 ## Who may manage endpoints
 
@@ -151,9 +153,17 @@ A bad signature or an old timestamp answers `401`, an oversized body `413`. A re
 | Command | What it does |
 |---|---|
 | `node strut webhooks:retry [--tenant=<uuid>]` | Sends deliveries whose retry is due (scheduled every minute). |
-| `node strut webhooks:prune [--tenant=<uuid>]` | Deletes finished deliveries older than `retentionDays` and expired receipts (daily). |
+| `node strut webhooks:prune [--tenant=<uuid>] [--resume-after=<uuid>]` | Deletes expired receipts, then finished deliveries older than `retentionDays` (daily). |
+| `node strut webhooks:reseal [--tenant=<uuid>] [--resume-after=<uuid>]` | Seals every endpoint secret again with the current `APP_KEY` (by hand, after a key rotation). |
 
-With tenancy on, both visit every team that has registered an endpoint (the package keeps that list in `webhook_tenants`), starting at a different team each minute; `--tenant` limits a run to the named teams. A `webhooks:retry` run stops visiting after 45 seconds, and with a real queue it only queues the due deliveries for the workers. Both are scheduled `withoutOverlapping()` and `onOneServer()`. If any team fails, the command exits with `webhooks_runs_failed` (the log names each team); after three failures in a row it stops.
+With tenancy on, the package keeps the teams that registered an endpoint in `webhook_tenants`, with `next_due_at`: the earliest time one of the team's deliveries is due. It is lowered in the same transaction as every delivery write that makes something due, and reset by each sweep (to the next due time, or cleared when nothing waits). `--tenant` limits any run to the named teams.
+
+- **`webhooks:retry`** visits only the teams whose `next_due_at` has come, starting at a different team each minute. A run stops visiting after 45 seconds, and with a real queue it only queues the due deliveries for the workers. It is an availability sweep: a failing team is logged and the others still run; the command then exits with `webhooks_runs_failed`, and after three failures in a row it stops.
+- **`webhooks:prune` and `webhooks:reseal`** visit every listed team in a fixed order. The first failure stops the run and prints the last finished team: run again with `--resume-after=<that team>`. Both are idempotent, so a re-run is always safe.
+
+`webhooks:retry` and `webhooks:prune` are scheduled `withoutOverlapping()` and `onOneServer()`. Every `tenant_key` is checked to be a UUID before the run switches to it.
+
+**Rotating `APP_KEY`:** put the old key in `APP_PREVIOUS_KEYS`, deploy the new `APP_KEY`, run `node strut webhooks:reseal` (it reports endpoints whose secret no key opens: rotate those), then remove the old key. The framework can't tell which key opened a value, so the command re-seals every secret each time.
 
 ## Development
 

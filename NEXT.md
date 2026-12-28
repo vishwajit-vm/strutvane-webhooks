@@ -54,7 +54,56 @@ Branch: `feat/webhooks-0.1` (from `origin/main`, which held only README and LICE
 ### How to verify (items 2–4)
 - `npx vitest run test/permissions.test.ts test/bridge.test.ts test/dispatch.test.ts test/limits.test.ts test/tenancy.test.ts test/units.test.ts`, then the full gate.
 
+## RFC-0035 §18 items 5–7 (on `feat/webhooks-0.1`)
+
+### Item 5: storage (§4, §6.7, §10)
+- **Done:** the migration adds deliveries `(tenant, status, claimed_until)` and `(tenant, endpoint_id, id)` and keeps the earlier indexes. Endpoints get `uuid` (string 36, NOT NULL); `slot` stays an integer NOT NULL; deliveries get `series_start`; `webhook_tenants` gets `next_due_at` (bigint, nullable, indexed). Every unique index has a fixed name (`src/names.ts`: `ENDPOINT_SLOT_INDEX`, `ENDPOINT_UUID_INDEX`, `DELIVERY_MESSAGE_INDEX`, `ATTEMPT_NUMBER_INDEX`, `RECEIPT_INDEX`, `TENANT_KEY_INDEX`).
+- `isUniqueViolationOn(error, index, tenantColumn?)` (`src/errors.ts`) needs the engine's code **and** the index on the same error in the `cause` chain:
+  - codes: PG `23505`, MySQL `ER_DUP_ENTRY` / errno 1062, SQLite `SQLITE_CONSTRAINT_UNIQUE` / extended code 2067;
+  - index: the PG `constraint` name, the MySQL `for key '…'` name, or the SQLite `UNIQUE constraint failed:` column list (exact, the tenant column left out).
+  - Used for the endpoint slot, the delivery `(endpoint_id, message_id)`, the attempt number, receipts and `webhook_tenants`. Any other duplicate is rethrown.
+- `next_due_at`:
+  - lowered to `MIN(existing, due)` (`store.markDue`) in the same transaction as every delivery insert (`#enqueue`), reschedule (`finish` when pending), deferral (`defer`), hand-off (`takeDeferred`) and manual retry (`requeue`);
+  - reset by each sweep (`store.settleDue`: locks the tenant row, then takes the earliest pending `next_attempt_at` or live `claimed_until`, or clears it).
+- `webhooks:retry` without `--tenant` visits only `dueTenants(now)`; prune and reseal visit every tenant in id order. Every `tenant_key` is checked as a UUID before `runWithTenant`.
+- Prune and reseal follow RFC-0029 §8.3: the first failure stops the run, and the command warns with the last finished tenant and `--resume-after=<uuid>` (also in the `webhooks_runs_failed` problem). Retry stays an availability sweep: log, continue, fail with `webhooks_runs_failed`, stop after 3 failures in a row.
+- **Tests:**
+  - `test/schema.test.ts`: the shape read back from `pragma_*` / `pg_index`, with and without tenancy; real driver errors on SQLite and PGlite; MySQL / better-sqlite3 shapes; the store settling a slot race but rethrowing a uuid duplicate.
+  - `test/maintenance.test.ts`: marks on both engines (PGlite as the runtime role), a rolled-back send leaving no mark, a live claim kept marked, retry skipping an unmarked tenant, `--resume-after` refusals, stop at the first failing tenant.
+  - `test/limits.test.ts`: due-only retry, prune resume.
+
+### Item 6: secrets (§5.3)
+- **Done:**
+  - Secrets are sealed under `webhooks.endpoint-secret:<endpoint uuid>` (`secretPurpose`, `SecretBox.seal/open(value, uuid)`). The uuid is a UUIDv7 from the framework id generator (`ids()`), lower-cased.
+  - `rotateSecret(id, { keepPrevious }, actor)`; `POST …/rotate` takes an optional JSON body `{ "keepPrevious": boolean }` (`checkRotate`: unknown members `unknown_key`, wrong type `invalid_type`, both 422; other media types 415 from the framework).
+  - `node strut webhooks:reseal [--tenant] [--resume-after]` seals the current and previous secrets again with the current key, page by page (`RESEAL_PAGE`). The write is conditional (a concurrent rotation wins and is counted as `changed`) and leaves `changed_at` alone. Output goes only through `ctx.out` and the logger.
+  - Audit lines `webhooks: audit` through the framework logger for `endpoint.created`, `secret_rotated`, `deleted`, `url_changed`, `events_changed`, `enabled` and `disabled`, with `{ action, endpoint: uuid, actor: id | null, tenant? }`, never the URL or a secret.
+- **Note for item 8:** `webhook_endpoints.uuid` exists (string 36, unique per tenant as `webhook_endpoints_uuid_unique`, UUIDv7). It is not yet in the views, routes or problem details; HTTP still uses the numeric id. Deliveries have no uuid column yet.
+- **Tests:** `test/secrets.test.ts` (purpose binding with a sealed value moved to another row, UUIDv7 shape, HTTP rotate with and without `keepPrevious`, strict bodies, the audit sequence with no URL or secret anywhere in the log, a null actor from app code); `test/maintenance.test.ts` (reseal after an `APP_KEY` rotation, then signing with the new key alone, idempotent; unreadable values counted by uuid and kept; expired previous cleared; previous-only unreadable; a lost race); `test/delivery.test.ts` (the purpose on the stored value).
+
+### Item 7: disable rule, manual retry, 3xx (§6.2, §6.4, §8)
+- **Done:**
+  - Disable rule: an endpoint is disabled when `consecutive_failures >= endpoints.disableAfterFailures` (30) **and** at least `endpoints.disableAfterHours` (new: default 24, 1–720) have passed since `max(last_success_at, registered_at)`. `secret_unreadable` uses the same rule.
+  - Manual retry (`store.requeue`): `series_start = attempts`, `next_attempt_at = now`. `#settle` counts the limit and the backoff step from `attempt - series_start`, so attempt numbers continue.
+  - 3xx: the framework client (`maxRedirects: 0`) throws `too_many_redirects` for 301/302/303/307/308 with a `Location` header, so the attempt keeps a null status code. Any other 3xx comes back as a response and is `http_status` with its code. Both are retried. The existing verdicts already did this; it is now tested and documented (`src/retry.ts`).
+- **Tests:** `test/disable.test.ts` (10 failures within an hour stay enabled; just before and just past 24 h; the window counted from the last success; too few failures past the window; unreadable secret; setting validation; a new series with attempts 3 and 4 and a restarted backoff; due at once); `test/ssrf.test.ts` (302 with Location, then 307 without and 300 with Location, on a real server).
+
+### Deviations from the RFC (items 5–7)
+- The unique indexes now have explicit names (needed to match them by name on every engine). Like every unique in a tenant table, `uuid` is unique per tenant, not globally (it is a UUIDv7, so a clash is not expected).
+- A claim doesn't lower `next_due_at`; instead `settleDue` keeps a live claim's `claimed_until` as due, so a crashed worker's row is taken over.
+- Reseal clears an expired previous secret, and leaves an unreadable value untouched (counted, with a warning naming the endpoint uuid; the fix is a rotation).
+- Prune deletes the receipts (a global table) before visiting tenants.
+- A malformed `tenant_key` counts as a failure: retry goes on with the others, while prune and reseal stop.
+- An extra audit action, `endpoint.events_changed`.
+- After a re-enable, the disable window still counts from the old `last_success_at` (the RFC's rule, read literally), so an endpoint that is still failing can be disabled again after `disableAfterFailures` more failures.
+- A 300 or 304 with `Location` is `http_status` (the client follows, and so refuses, only the redirect codes).
+- `settleDue` concurrency is exercised only on engines that serialize writes (SQLite, PGlite); the design (the tenant row lock, then fresh MIN statements) still needs a test on real PostgreSQL/MySQL.
+
+### How to verify (items 5–7)
+- `npx vitest run test/schema.test.ts test/maintenance.test.ts test/secrets.test.ts test/disable.test.ts test/ssrf.test.ts test/limits.test.ts test/delivery.test.ts`, then the full gate.
+
 ## Next
+- Items 8–11 of RFC-0035 §18 (item 8 first: public uuids in views and routes, see the note under item 6).
 - Gate 3× on the final commit (lane c); PR #1 held until RFC-0035 is accepted.
 - Later (not blocking 0.1): a per-endpoint in-flight cap; MySQL and PostgreSQL integration tests for concurrent claims and endpoint creates (CI runs SQLite and PGlite only, which serialize writes).
 - Open items from the review are tracked in the private findings file (hub, 2026-12-28 webhooks entry), not here.
@@ -79,6 +128,9 @@ Branch: `feat/webhooks-0.1` (from `origin/main`, which held only README and LICE
 17. The client pins the first checked address with no fallback to the other family (the package's resolver lists IPv4 first).
 18. Model events have a payload type (`ModelEventPayload`) but no marker or runtime guard, so the package tells them from custom payloads by shape (`isModelPayload`).
 19. No supported way to ask the queue how many jobs of a kind a tenant has waiting, so the creation cap counts the package's own rows (in-flight claims and due pending deliveries) instead.
+20. `UniqueViolationError` names the table and columns but not the index, so the package matches the driver error in its `cause` (`isUniqueViolationOn`) to tell one unique index from another.
+21. The encrypter can't say which key opened a value, so `webhooks:reseal` re-seals every secret on every run.
+22. The container refuses to rebind a token once it has been resolved, so tests that rotate `APP_KEY` mid-test bind a switchable encrypter before boot.
 
 ## How to verify
 - `npm ci` then `npm run ci` (3× green before any PR).

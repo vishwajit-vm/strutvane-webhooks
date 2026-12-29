@@ -270,7 +270,7 @@ describe.each(ENGINES)(
       expect(
         (await command(fx, 'webhooks:prune').run({ flags: { 'resume-after': TENANT_B }, out }))
           .data,
-      ).toEqual({ deliveries: 0, receipts: 0 })
+      ).toEqual({ deliveries: 0, payloads: 0, receipts: 0 })
     })
   },
 )

@@ -479,8 +479,59 @@ describe('pruning', () => {
     fx.http.fake({ '*': { status: 500 } })
     await fx.inApp(() => fx.service().send('invoice.paid', { id: 2 }))
     fx.clock.advance(25 * HOUR)
-    expect(await fx.inApp(() => fx.service().prune())).toBe(1)
+    expect(await fx.inApp(() => fx.service().prune())).toEqual({ deliveries: 1, payloads: 0 })
     expect((await deliveries(fx)).map((r) => r['status'])).toEqual(['pending'])
     expect(await fx.rows('webhook_attempts')).toHaveLength(1)
+  })
+
+  it('nulls the payloads of finished deliveries after payloadRetentionDays, never pending ones', async () => {
+    const fx = await webhooksApp({
+      settings: {
+        events: { 'invoice.paid': {} },
+        retentionDays: 30,
+        payloadRetentionDays: 2,
+        delivery: { maxAttempts: 2, backoff: [604_800] },
+      },
+    })
+    await endpoint(fx)
+    await fx.inApp(() => fx.service().send('invoice.paid', { id: 1, email: 'a@example.com' }))
+    fx.http.fake({ '*': { status: 500 } })
+    await fx.inApp(() => fx.service().send('invoice.paid', { id: 2 }))
+    fx.clock.advance(47 * HOUR)
+    expect(await fx.inApp(() => fx.service().prune())).toEqual({ deliveries: 0, payloads: 0 })
+    fx.clock.advance(2 * HOUR)
+    expect(await fx.inApp(() => fx.service().prune())).toEqual({ deliveries: 0, payloads: 1 })
+    const rows = await deliveries(fx)
+    expect(rows.map((r) => [r['status'], r['payload'] === null])).toEqual([
+      ['succeeded', true],
+      ['pending', false],
+    ])
+    // Idempotent: nothing more to drop.
+    expect(await fx.inApp(() => fx.service().prune())).toEqual({ deliveries: 0, payloads: 0 })
+    // The log row stays, without the body.
+    const detail = await fx.inApp(() => fx.service().findDelivery(String(rows[0]?.['uuid'])))
+    expect(detail).toMatchObject({ status: 'succeeded', payload: null })
+    expect(JSON.stringify(detail)).not.toContain('a@example.com')
+  })
+
+  it('refuses to retry a delivery whose payload was dropped', async () => {
+    const fx = await webhooksApp({
+      settings: {
+        events: { 'invoice.paid': {} },
+        payloadRetentionDays: 1,
+        delivery: { maxAttempts: 1 },
+      },
+    })
+    await endpoint(fx)
+    fx.http.fake({ '*': { status: 500 } })
+    await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }))
+    fx.clock.advance(25 * HOUR)
+    expect(await fx.inApp(() => fx.service().prune())).toEqual({ deliveries: 0, payloads: 1 })
+    const [row] = await deliveries(fx)
+    expect(row).toMatchObject({ status: 'failed', payload: null })
+    await expect(
+      fx.inApp(() => fx.service().retryDelivery(String(row?.['uuid']))),
+    ).rejects.toMatchObject({ code: 'webhooks_conflict' })
+    expect(fx.http.recorded()).toHaveLength(1)
   })
 })

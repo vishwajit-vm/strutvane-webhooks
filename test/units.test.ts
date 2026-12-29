@@ -694,3 +694,46 @@ describe('public ids', () => {
       expect(publicId(bad), String(bad)).toBeUndefined()
   })
 })
+
+describe('screen and retention settings (RFC-0035 §9, §10)', () => {
+  it('has the documented defaults', () => {
+    const settings = resolveSettings({})
+    expect(settings.uiPath).toBe('/webhooks')
+    expect(settings.permissions.view).toBe('webhooks.view')
+    expect(settings.retentionDays).toBe(30)
+    expect(settings.payloadRetentionDays).toBe(7)
+    expect(settings.delivery.maxResponseBytes).toBe(1_048_576)
+    // A shorter retention caps the payload default.
+    expect(resolveSettings({ retentionDays: 3 }).payloadRetentionDays).toBe(3)
+  })
+
+  it('accepts a configured uiPath and view permission', () => {
+    const settings = resolveSettings({
+      uiPath: '/settings/webhooks',
+      permissions: { view: 'integrations.view' },
+      payloadRetentionDays: 30,
+    })
+    expect(settings.uiPath).toBe('/settings/webhooks')
+    expect(settings.permissions.view).toBe('integrations.view')
+    expect(settings.payloadRetentionDays).toBe(30)
+  })
+
+  it('refuses bad values, naming the setting', () => {
+    for (const [input, name] of [
+      [{ uiPath: 'webhooks' }, 'uiPath'],
+      [{ uiPath: '/Webhooks' }, 'uiPath'],
+      [{ uiPath: '/a/../b' }, 'uiPath'],
+      [{ uiPath: '/a/b/c/d/e' }, 'uiPath'],
+      [{ uiPath: 7 }, 'uiPath'],
+      [{ permissions: { view: '*' } }, 'permissions.view'],
+      [{ permissions: { view: 'view' } }, 'permissions.view'],
+      [{ permissions: { manage: 'webhooks.manage' } }, 'permissions.manage'],
+      [{ permissions: [] }, 'permissions'],
+      [{ payloadRetentionDays: 0 }, 'payloadRetentionDays'],
+      [{ retentionDays: 10, payloadRetentionDays: 11 }, 'payloadRetentionDays'],
+      [{ payloadRetentionDays: 1.5 }, 'payloadRetentionDays'],
+    ] as const) {
+      expect(() => resolveSettings(input), JSON.stringify(input)).toThrow(name)
+    }
+  })
+})

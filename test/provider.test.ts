@@ -4,19 +4,19 @@
  * their visibility, the `webhooks()` accessor, and the event bridge without a tenant.
  */
 import { PolicyRegistryToken } from '@strutvane/framework'
-import { EventBusToken } from '@strutvane/framework/core'
+import {
+  MANIFEST_PATH,
+  type Permission,
+  type PermissionProvider,
+} from '@strutvane/framework/contracts'
+import { EventBusToken, PermissionProviderToken } from '@strutvane/framework/core'
 import { Schedule, type ScheduledTask } from '@strutvane/framework/schedule'
 import { describe, expect, it } from 'vitest'
 import { DatabaseReceiptStore } from '../src/incoming/receipts.ts'
 import { DELIVER_JOB } from '../src/names.ts'
 import { may } from '../src/policy.ts'
 import { WebhooksServiceProvider } from '../src/provider.ts'
-import {
-  deliveriesScreen,
-  endpointsScreen,
-  SCREEN_PERMISSION,
-  webhookScreens,
-} from '../src/screens.ts'
+import { deliveriesScreen, endpointsScreen, webhookScreens } from '../src/screens.ts'
 import { type WebhookBus, WebhookService } from '../src/service.ts'
 import { ReceiptStoreToken, WebhookServiceToken } from '../src/tokens.ts'
 import { webhooks } from '../src/webhooks.ts'
@@ -130,6 +130,7 @@ describe('WebhooksServiceProvider', () => {
     fx.clock.advance(48 * HOUR)
     expect((await command(fx, 'webhooks:prune').run({ flags: {}, out })).data).toEqual({
       deliveries: 1,
+      payloads: 0,
       receipts: 1,
     })
     await expect(
@@ -151,6 +152,7 @@ describe('WebhooksServiceProvider', () => {
     // No tenant has endpoints yet: nothing to visit.
     expect((await command(fx, 'webhooks:prune').run({ flags: {}, out })).data).toEqual({
       deliveries: 0,
+      payloads: 0,
       receipts: 0,
     })
     expect((await command(fx, 'webhooks:retry').run({ flags: {}, out })).data).toEqual({
@@ -167,7 +169,7 @@ describe('WebhooksServiceProvider', () => {
     ).toEqual({ attempted: 1, succeeded: 0 })
     expect(
       (await command(fx, 'webhooks:prune').run({ flags: { tenant: TENANT_A }, out })).data,
-    ).toEqual({ deliveries: 0, receipts: 0 })
+    ).toEqual({ deliveries: 0, payloads: 0, receipts: 0 })
   })
 
   it('skips (and logs) a bus event without a tenant in a tenancy app', async () => {
@@ -198,18 +200,65 @@ describe('screens', () => {
   it('needs the permission and the policy, for the tenant audience with tenancy', async () => {
     const fx = await webhooksApp()
     const policies = () => fx.app.make(PolicyRegistryToken)
-    const tenant = webhookScreens('/api/_webhooks', policies, true)
+    const options = {
+      path: '/api/_webhooks',
+      uiPath: '/webhooks',
+      permission: 'webhooks.view' as Permission,
+      policies,
+    }
+    const tenant = webhookScreens({ ...options, tenancy: true })
     expect(tenant.map((r) => [r.audience, r.permission])).toEqual([
-      ['tenant', SCREEN_PERMISSION],
-      ['tenant', SCREEN_PERMISSION],
+      ['tenant', 'webhooks.view'],
+      ['tenant', 'webhooks.view'],
     ])
-    const [first] = webhookScreens('/api/_webhooks', policies, false)
+    const [first] = webhookScreens({ ...options, tenancy: false })
     expect(first?.audience).toBe('any')
     const visible = first?.visible
     if (visible === undefined) throw new Error('no visible check')
     expect(await visible({ actor: actor('1', ADMIN) } as never)).toBe(true)
     expect(await visible({ actor: actor('1', ['member']) } as never)).toBe(false)
     expect(await visible({ actor: null } as never)).toBe(false)
+  })
+
+  it('registers under @strutvane/webhooks at uiPath with permissions.view (RFC-0035 §9)', async () => {
+    // The app's real screen registry, read back through the manifest the UI loads.
+    const granted = new Set<string>()
+    const permissions: PermissionProvider = {
+      async can(_actor, permission) {
+        const allowed = granted.has(permission)
+        return { allowed, reason: allowed ? 'allow:test' : 'default-deny' }
+      },
+      async filterFor() {
+        return { op: 'false' } as never
+      },
+    }
+    const boot = (settings: Record<string, unknown>) =>
+      webhooksApp({
+        settings: { events: { 'invoice.paid': {} }, ...settings },
+        before: (app) => app.container.value(PermissionProviderToken, permissions),
+      })
+    const screens = async (fx: WebhooksApp) => {
+      const response = await fx.json('GET', MANIFEST_PATH, { actor: actor('1', ADMIN) })
+      return ((response.body['screens'] ?? []) as { id: string; path: string }[]).map(
+        (screen) => screen.path,
+      )
+    }
+    const custom = await boot({
+      uiPath: '/integrations/hooks',
+      permissions: { view: 'integrations.view' },
+    })
+    granted.add('webhooks.view')
+    expect(await screens(custom)).toEqual([])
+    granted.add('integrations.view')
+    expect(await screens(custom)).toEqual(['/integrations/hooks', '/integrations/hooks/deliveries'])
+    // The defaults: /webhooks, needing webhooks.view.
+    granted.clear()
+    const defaults = await boot({})
+    expect(await screens(defaults)).toEqual([])
+    granted.add('webhooks.view')
+    expect(await screens(defaults)).toEqual(['/webhooks', '/webhooks/deliveries'])
+    // No screens without routes (they read the API).
+    expect(await screens(await boot({ routes: false }))).toEqual([])
   })
 
   it('may() allows only a literal true, and denies when the policy is missing or throws', async () => {

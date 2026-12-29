@@ -222,7 +222,7 @@ export function migrationSource(tenancy: boolean, column = 'tenant_id'): string 
 // - webhook_endpoints: uuid is the endpoint's public id (UUIDv7); secret and previous_secret are
 //   encrypted with the app key, bound to that uuid (never shown again after creation); an endpoint
 //   is enabled while disabled_reason is null. slot (1 to endpoints.maxPerTenant, unique per
-//   tenant) makes the endpoint cap hold under concurrent creates.
+//   tenant) makes the endpoint cap hold under concurrent creates. last_ping_at: one ping a minute.
 // - webhook_deliveries: one row per message and endpoint (uuid: its public id, UUIDv7); payload
 //   is the exact body signed, nulled after payloadRetentionDays.
 //   deferred_at is set while a delivery waits for its team's in-flight cap; series_start is the
@@ -252,6 +252,7 @@ ${tenant}        t.string('uuid', 36)
         t.bigInteger('last_failure_at').nullable()
         t.bigInteger('registered_at')
         t.bigInteger('changed_at')
+        t.bigInteger('last_ping_at').nullable()
         t.integer('slot')
         t.unique([${lead}'uuid'], '${ENDPOINT_UUID_INDEX.name}')
         t.unique([${lead}'slot'], '${ENDPOINT_SLOT_INDEX.name}')

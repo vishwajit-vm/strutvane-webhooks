@@ -21,7 +21,9 @@
  * with one of the names is not a table and doesn't count.
  *
  * **Fail closed:** a folder or file that exists but can't be read refuses the install too
- * (`webhooks.install.scan_failed`): an unchecked file could hold the clash.
+ * (`webhooks.install.scan_failed`): an unchecked file could hold the clash. So do a dangling
+ * link and a folder nested deeper than {@link MAX_DEPTH}. Symbolic links (and Windows junctions)
+ * are followed, each real folder once, so a link loop ends.
  *
  * The devkit has no shared helper for this yet (RFC-0035 §11 gap 23); the scan follows the one
  * `@strutvane/settings` uses, so both behave the same until it moves into the framework.
@@ -29,7 +31,7 @@
  * @module
  */
 import type { Dirent } from 'node:fs'
-import { readdir, readFile } from 'node:fs/promises'
+import { readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   ATTEMPTS_TABLE,
@@ -57,7 +59,7 @@ export const TABLE_DECLARATION_DIRS: readonly string[] = Object.freeze([
 /** The source files scanned. */
 const SOURCE_FILE = /\.(?:[cm]?ts|[cm]?js)$/
 
-/** How deep the scan goes below each folder (a guard against link loops, not a real limit). */
+/** How deep the scan goes below each folder; anything deeper refuses the install (fail closed). */
 export const MAX_DEPTH = 8
 
 /** `.create('a'` / `.table('a'` / `.rename('a', 'b'`: the first one or two string arguments. */
@@ -167,23 +169,59 @@ async function entriesOf(root: string, dir: string): Promise<Dirent[] | undefine
   }
 }
 
+/** What a directory entry is, following a symbolic link (or junction) to its target. */
+async function kindOf(
+  root: string,
+  path: string,
+  entry: Dirent,
+): Promise<'dir' | 'file' | 'other'> {
+  if (entry.isDirectory()) return 'dir'
+  if (entry.isFile()) return 'file'
+  if (!entry.isSymbolicLink()) return 'other'
+  try {
+    const target = await stat(join(root, ...path.split('/')))
+    return target.isDirectory() ? 'dir' : target.isFile() ? 'file' : 'other'
+  } catch (error) {
+    // A dangling or unreadable link could point at a declaration: fail closed.
+    throw scanFailed(path, error)
+  }
+}
+
 async function scanDir(
   root: string,
   dir: string,
   skip: ReadonlySet<string>,
   depth: number,
   found: TableClash[],
+  visited: Set<string>,
 ): Promise<void> {
+  // Linked folders are followed once each (by their real path), so a link loop ends.
+  let real: string
+  try {
+    real = await realpath(join(root, ...dir.split('/')))
+  } catch (error) {
+    if ((error as { readonly code?: unknown }).code === 'ENOENT') return
+    throw scanFailed(dir, error)
+  }
+  if (visited.has(real)) return
+  visited.add(real)
   const entries = await entriesOf(root, dir)
   if (entries === undefined) return
   for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
     const path = `${dir}/${entry.name}`
-    if (entry.isDirectory()) {
-      if (entry.name === 'node_modules' || depth >= MAX_DEPTH) continue
-      await scanDir(root, path, skip, depth + 1, found)
+    const kind = await kindOf(root, path, entry)
+    if (kind === 'dir') {
+      if (entry.name === 'node_modules') continue
+      // Deeper than any real migrations folder: refused rather than left unchecked.
+      if (depth >= MAX_DEPTH)
+        throw new WebhooksInstallError('webhooks.install.scan_failed', {
+          path,
+          code: 'TOO_DEEP',
+        })
+      await scanDir(root, path, skip, depth + 1, found, visited)
       continue
     }
-    if (!entry.isFile() || !SOURCE_FILE.test(entry.name) || skip.has(path)) continue
+    if (kind !== 'file' || !SOURCE_FILE.test(entry.name) || skip.has(path)) continue
     let source: string
     try {
       source = await readFile(join(root, ...path.split('/')), 'utf8')
@@ -208,7 +246,8 @@ export async function findTableClashes(
 ): Promise<TableClash[]> {
   const skip = new Set(ownPaths)
   const found: TableClash[] = []
-  for (const dir of TABLE_DECLARATION_DIRS) await scanDir(projectRoot, dir, skip, 0, found)
+  const visited = new Set<string>()
+  for (const dir of TABLE_DECLARATION_DIRS) await scanDir(projectRoot, dir, skip, 0, found, visited)
   return found
 }
 

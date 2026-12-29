@@ -724,6 +724,18 @@ export class WebhookService {
       await this.#handOff()
       return undefined
     }
+    if (delivery.payload === '') {
+      // The payload was dropped (payloadRetentionDays): never sign and send an empty body.
+      await store.finish(id, attempt, {
+        status: 'failed',
+        nextAttemptAt: null,
+        lastStatus: null,
+        lastError: 'payload_missing',
+        finishedAt: clock(),
+      })
+      await this.#handOff()
+      return undefined
+    }
     const secrets = this.#secretsOf(endpoint, claimedAt)
     if (secrets === undefined)
       // An app-configuration problem, not the receiver's: most likely a worker running with a
@@ -976,10 +988,16 @@ export class WebhookService {
       // tenant's slow receivers don't hold the scheduler). Deferred ones are taken at most a
       // cap's worth per run (normally finished attempts hand them on), so a deferred backlog
       // isn't re-queued all at once every minute.
-      const due = await store.due(now(), limit, false)
+      //
+      // A pending delivery normally has its own (delayed) job on the queue: the sweep is the
+      // backstop for a lost one. So it only re-queues deliveries overdue by more than a whole
+      // attempt (a healthy queue has claimed them by then), and at most a cap's worth per run:
+      // when workers fall behind, each sweep must not add another job per waiting delivery.
+      const cap = this.#cap()
+      const overdue = now() - this.#o.settings.delivery.timeoutMs - CLAIM_GRACE_MS
+      const due = await store.due(overdue, cap > 0 ? Math.min(limit, cap) : limit, false)
       for (const delivery of due) await this.#dispatch(delivery.id)
       let queued = due.length
-      const cap = this.#cap()
       for (let taken = 0; taken < cap; taken += 1) {
         const next = await store.takeDeferred(now())
         if (next === undefined) break
@@ -1408,8 +1426,7 @@ export class WebhookService {
     // At most one ping a minute per endpoint: each ping can hold a delivery worker for the whole
     // request timeout, so an admin pointing an endpoint at a host that never answers can't keep
     // the shared workers busy by pinging in a loop.
-    const last = await this.#o.store.lastQueuedAt(endpoint.id, PING_EVENT)
-    if (last !== undefined && this.#o.now() - last < PING_COOLDOWN_MS)
+    if (!(await this.#o.store.takePing(endpoint.id, this.#o.now(), PING_COOLDOWN_MS)))
       throw new WebhooksError('webhooks_rate_limited')
     return this.#enqueue(
       PING_EVENT,

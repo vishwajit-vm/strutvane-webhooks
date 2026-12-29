@@ -27,6 +27,8 @@ export type AttemptError =
   | 'invalid_header'
   | 'secret_unreadable'
   | 'send_failed'
+  /** The payload was dropped (`payloadRetentionDays`): there is nothing to sign, so nothing is sent. */
+  | 'payload_missing'
 
 /**
  * What to do after an attempt.

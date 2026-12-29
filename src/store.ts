@@ -292,6 +292,7 @@ export class WebhookStore {
           last_failure_at: null,
           registered_at: values.now,
           changed_at: values.now,
+          last_ping_at: null,
           slot: values.slot,
         }),
       )
@@ -644,17 +645,27 @@ export class WebhookStore {
 
   // ---- deliveries -------------------------------------------------------------------------
 
-  /** When the endpoint's latest delivery of `event` was queued (epoch ms), or `undefined`. */
-  async lastQueuedAt(endpointId: string, event: string): Promise<number | undefined> {
+  /**
+   * Take the endpoint's ping slot: one conditional write of `last_ping_at`, true only when no
+   * ping was taken in the last `cooldownMs`. One statement, so of several pings at once exactly
+   * one wins on every engine (a read-then-insert would let them all through).
+   */
+  async takePing(endpointId: string, now: number, cooldownMs: number): Promise<boolean> {
     const key = idNumber(endpointId)
-    if (key === undefined) return undefined
-    const row = await this.#deliveries
-      .query()
-      .where('endpoint_id', key)
-      .where('event', event)
-      .orderBy('id', 'desc')
-      .first()
-    return row === undefined ? undefined : numberValue(row['queued_at'])
+    if (key === undefined) return false
+    const model = this.#endpoints
+    const tenant = tenantCondition(model, this.#tenant())
+    const taken = await retryTransient(
+      () =>
+        runStatement(
+          model,
+          'webhooks: take the ping slot',
+          sql`UPDATE ${sql.id(ENDPOINTS_TABLE)} SET ${sql.id('last_ping_at')} = ${now} WHERE ${tenant.where}${sql.id('id')} = ${key} AND (${sql.id('last_ping_at')} IS NULL OR ${sql.id('last_ping_at')} <= ${now - cooldownMs})`,
+          tenant.options,
+        ),
+      0,
+    )
+    return taken === 1
   }
 
   /**
@@ -978,6 +989,8 @@ export class WebhookStore {
    * backoff count from the new series. `true` when this call did it.
    */
   async requeue(id: string, now: number): Promise<boolean> {
+    // `payload IS NOT NULL` in the statement itself: a prune that drops the payload between the
+    // caller's read and this write must not leave an empty body pending.
     const key = idNumber(id)
     if (key === undefined) return false
     const model = this.#deliveries
@@ -986,7 +999,7 @@ export class WebhookStore {
       const result = await runStatement(
         model,
         'webhooks: retry a delivery',
-        sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${'pending'}, ${sql.id('series_start')} = ${sql.id('attempts')}, ${sql.id('next_attempt_at')} = ${now}, ${sql.id('deferred_at')} = ${null}, ${sql.id('finished_at')} = ${null} WHERE ${tenant.where}${sql.id('id')} = ${key} AND ${sql.id('status')} IN (${'failed'}, ${'cancelled'})`,
+        sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('status')} = ${'pending'}, ${sql.id('series_start')} = ${sql.id('attempts')}, ${sql.id('next_attempt_at')} = ${now}, ${sql.id('deferred_at')} = ${null}, ${sql.id('finished_at')} = ${null} WHERE ${tenant.where}${sql.id('id')} = ${key} AND ${sql.id('status')} IN (${'failed'}, ${'cancelled'}) AND ${sql.id('payload')} IS NOT NULL`,
         tenant.options,
       )
       if (result.rowsAffected === 1) await this.markDue(now)

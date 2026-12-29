@@ -755,6 +755,8 @@ export class WebhookService {
               allow: settings.endpoints.allow,
               ports: settings.endpoints.ports,
               appHost: settings.endpoints.appHost,
+              allowHttp: settings.endpoints.allowHttp,
+              allowIpLiterals: settings.endpoints.allowIpLiterals,
             },
             started,
           )

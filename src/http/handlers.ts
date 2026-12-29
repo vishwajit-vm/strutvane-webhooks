@@ -14,10 +14,13 @@
  *    public UUIDv7 ids, never auto-increment ones (which would show a team's volume);
  * 5. the ability for a change denies: `403`.
  *
- * Subscribing an endpoint to an event whose catalogue entry names a `permission` (on create, or a
- * PATCH that adds the event) also needs that permission from the app's `PermissionProvider`:
+ * Subscribing an endpoint to an event whose catalogue entry names a `permission` (on create, a
+ * PATCH that adds the event, or a PATCH that moves the endpoint to a new URL, which sends all its
+ * events to a new receiver) also needs that permission from the app's `PermissionProvider`:
  * otherwise `422` with an `event_not_permitted` issue per event, after the policy's `create`
- * allowed the draft. `GET /events` lists only the events the actor may subscribe to.
+ * allowed the draft. `GET /events` lists only the events the actor may subscribe to; retrying a
+ * delivery of such an event needs the permission too (`403`), and a delivery's payload is shown
+ * only with it (`payload: null`, `payloadHidden: true` otherwise).
  *
  * An unexpected error is logged by name and code (never its message, which may quote data) and
  * answers `503 webhooks_unavailable`.
@@ -171,8 +174,13 @@ export function createHandlers(options: HandlerOptions): WebhookHandlers {
           }
           if (!(await may(registry, 'create', user, draft))) return problem('webhooks_forbidden')
         }
-        // Only the events the PATCH adds need their permission: the endpoint already had the rest.
-        if (patch.events !== undefined) {
+        // A new URL sends every event of the endpoint to a new receiver: a new export of each, so
+        // all of them need their permission. Otherwise only the events the PATCH adds do (the
+        // endpoint already delivered the rest to the same receiver).
+        const events = patch.events ?? endpoint.events
+        if (patch.url !== undefined && patch.url !== endpoint.url)
+          await checkPermitted(service, user, events, events)
+        else if (patch.events !== undefined) {
           const added = patch.events.filter((name) => !endpoint.events.includes(name))
           await checkPermitted(service, user, added, patch.events)
         }
@@ -217,7 +225,14 @@ export function createHandlers(options: HandlerOptions): WebhookHandlers {
         parseNoQuery(ctx.query)
         const delivery = await service.findDelivery(parsePathId(ctx.param('id')))
         if (delivery === undefined) return problem('webhooks_not_found')
-        return json(200, { data: delivery })
+        // The payload of an event with a `permission` is that event's data: shown only to people
+        // who may subscribe to it (viewAny alone shows the log row, not the data).
+        const hidden = (await service.notPermitted(actorOf(ctx.user), [delivery.event])).length > 0
+        return json(200, {
+          data: hidden
+            ? { ...delivery, payload: null, payloadHidden: true }
+            : { ...delivery, payloadHidden: false },
+        })
       }),
     retryDelivery: (ctx) =>
       serve(ctx, async (user, registry, service) => {
@@ -227,6 +242,9 @@ export function createHandlers(options: HandlerOptions): WebhookHandlers {
         const endpoint = await service.findEndpoint(delivery.endpointId)
         if (endpoint === undefined) return problem('webhooks_not_found')
         if (!(await may(registry, 'update', user, endpoint))) return problem('webhooks_forbidden')
+        // A retry re-sends the event's data: it needs the event's permission like subscribing.
+        if ((await service.notPermitted(actorOf(user), [delivery.event])).length > 0)
+          return problem('webhooks_forbidden')
         return json(202, { data: await service.retryDelivery(delivery.id) })
       }),
   }

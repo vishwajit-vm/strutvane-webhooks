@@ -154,9 +154,12 @@ export function isIpLiteral(host: string): boolean {
  * @example
  * isInternalName('api.internal') // true
  * isInternalName('intranet') // true (a single label: the OS would add a search domain)
+ * isInternalName('api.internal.') // true (an empty label: never a public name; resolvers differ)
  */
 export function isInternalName(host: string): boolean {
-  if (INTERNAL_NAMES.has(host) || !host.includes('.')) return true
+  // An empty label (`a..b`, or a second trailing dot left after one was removed) is not a valid
+  // public name, and resolvers treat it differently: refused like an internal one.
+  if (INTERNAL_NAMES.has(host) || !host.includes('.') || host.split('.').includes('')) return true
   return INTERNAL_SUFFIXES.some((suffix) => host.endsWith(suffix))
 }
 

@@ -459,15 +459,29 @@ function allowList(raw: unknown): readonly string[] {
   if (
     !Array.isArray(raw) ||
     raw.length > 50 ||
-    !raw.every(
-      (value) => typeof value === 'string' && ALLOW_ENTRY.test(value) && value.trim() !== '*',
-    )
+    !raw.every((value) => typeof value === 'string' && ALLOW_ENTRY.test(value) && narrow(value))
   )
     throw configError(
       'endpoints.allow',
-      'a list of at most 50 CIDR ranges or host names (never "*" alone)',
+      'a list of at most 50 CIDR ranges or host names (a wildcard covers at least two labels, such as *.hooks.example.com; never "*" or *.com)',
     )
   return Object.freeze([...(raw as string[])])
+}
+
+/**
+ * Is an allow entry narrow enough? Every team's endpoints can reach what is listed, so a wildcard
+ * must keep at least two labels (`*.hooks.example.com`), never a whole top-level domain (`*.com`)
+ * or everything (`*`).
+ */
+function narrow(entry: string): boolean {
+  if (!entry.includes('*')) return true
+  if (!entry.startsWith('*.') || entry.indexOf('*', 1) !== -1) return false
+  return (
+    entry
+      .slice(2)
+      .split('.')
+      .filter((label) => label !== '').length >= 2
+  )
 }
 
 function ports(raw: unknown, allowHttp: boolean): readonly number[] {

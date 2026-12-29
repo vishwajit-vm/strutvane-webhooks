@@ -56,6 +56,10 @@ export interface DeliveryRules {
   readonly allow: readonly string[]
   /** The host of `APP_URL` (lower case, no trailing dot), or `undefined`. */
   readonly appHost?: string | undefined
+  /** `endpoints.allowHttp`; absent means `false` (fail closed). */
+  readonly allowHttp?: boolean
+  /** `endpoints.allowIpLiterals`; absent means `false` (fail closed). */
+  readonly allowIpLiterals?: boolean
 }
 
 /**
@@ -125,11 +129,14 @@ export function createDeliveryClient(options: DeliveryClientOptions): HttpClient
  * may be tried. The rules are re-applied at send time because the settings may have changed
  * since the URL was saved, and because an app-bound client brings none of them.
  *
- * - `invalid_url` (failed for good, the endpoint stays enabled): unparsable, or a port outside
- *   `endpoints.ports`. Not an attack on its own: an operator who narrowed the ports, or turned
- *   `allowHttp` off, fixes it by changing the URL or the setting.
+ * - `invalid_url` (failed for good, the endpoint stays enabled): unparsable, a scheme other than
+ *   `https:` (`http:` only while `allowHttp` is on), or a port outside `endpoints.ports`. Not an
+ *   attack on its own: an operator who narrowed the ports, or turned `allowHttp` off, fixes it by
+ *   changing the URL or the setting. So a saved `http:` URL stops being sent in clear text as soon
+ *   as `allowHttp` is off, whatever its port.
  * - `ssrf_blocked` (the endpoint is disabled): the app's own host, a single-label or internal
- *   name, or a refused literal address.
+ *   name (an empty label too), an IP literal while `allowIpLiterals` is off, or a refused literal
+ *   address.
  *
  * @example
  * checkTarget('https://hooks.example.com:8443/in', { ports: [443], allow: [] }) // 'invalid_url'
@@ -137,10 +144,15 @@ export function createDeliveryClient(options: DeliveryClientOptions): HttpClient
 export function checkTarget(target: string, rules: DeliveryRules): AttemptError | undefined {
   if (!URL.canParse(target)) return 'invalid_url'
   const url = new URL(target)
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && rules.allowHttp === true))
+    return 'invalid_url'
   if (!rules.ports.includes(effectivePort(url))) return 'invalid_url'
   const host = normalizeHost(url.hostname)
   const addresses = new AddressRules(rules)
-  if (isIpLiteral(host)) return addresses.refusesAddress(host) ? 'ssrf_blocked' : undefined
+  if (isIpLiteral(host))
+    return rules.allowIpLiterals !== true || addresses.refusesAddress(host)
+      ? 'ssrf_blocked'
+      : undefined
   if (addresses.refusesHost(host)) return 'ssrf_blocked'
   if (isInternalName(host)) return 'ssrf_blocked'
   return undefined

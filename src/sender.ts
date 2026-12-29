@@ -59,6 +59,10 @@ export interface AttemptLimits {
   readonly ports: readonly number[]
   /** The host of `APP_URL`: refused (`ssrf_blocked`) unless `allow` lists it. */
   readonly appHost?: string | undefined
+  /** `endpoints.allowHttp` (absent: `false`): an `http:` URL fails with `invalid_url` without it. */
+  readonly allowHttp?: boolean
+  /** `endpoints.allowIpLiterals` (absent: `false`): an IP literal is `ssrf_blocked` without it. */
+  readonly allowIpLiterals?: boolean
 }
 
 /**

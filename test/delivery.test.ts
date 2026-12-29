@@ -471,6 +471,30 @@ describe('claims', () => {
   })
 })
 
+describe('rules re-applied at send time', () => {
+  it('sends nothing to a saved http: URL or IP literal once the setting is off', async () => {
+    const fx = await webhooksApp()
+    for (const [url, error] of [
+      ['http://hooks.receiver.example:443/in', 'invalid_url'],
+      ['https://203.0.113.7/in', 'ssrf_blocked'],
+    ] as const) {
+      const { id } = await endpoint(fx)
+      await fx.inApp(() =>
+        runWithoutTenant('test', () =>
+          fx.connection.run(
+            unsafeRaw('test', sql`UPDATE webhook_endpoints SET url = ${url} WHERE uuid = ${id}`),
+          ),
+        ),
+      )
+      await fx.inApp(() => fx.service().send('invoice.paid', { id: url }))
+      expect(fx.http.recorded(), url).toHaveLength(0)
+      const attempts = await fx.rows('webhook_attempts')
+      expect(attempts.at(-1)?.['error'], url).toBe(error)
+      await fx.inApp(() => fx.service().deleteEndpoint(id))
+    }
+  })
+})
+
 describe('pruning', () => {
   it('deletes finished deliveries older than retentionDays and keeps the rest', async () => {
     const fx = await webhooksApp({ settings: { events: { 'invoice.paid': {} }, retentionDays: 1 } })

@@ -133,6 +133,69 @@ describe('per-event permissions', () => {
     expect((shown.body['data'] as { events: string[] }).events).toEqual(['invoice.paid'])
   })
 
+  it('a URL change needs the permission of every event; a retry and the payload need the event’s', async () => {
+    const fx = await webhooksApp({
+      settings: { ...SETTINGS, delivery: { maxAttempts: 1 } },
+      before: (a) => a.container.value(PermissionProviderToken, exportProvider()),
+    })
+    const created = await fx.json('POST', `${BASE}/endpoints`, {
+      actor: exporter,
+      body: { url: HOOK_URL, events: ['invoice.paid', 'invoice.exported'] },
+    })
+    const id = (created.body['data'] as { id: string }).id
+    // Moving the endpoint would send the exported invoices to a new receiver: refused, unchanged.
+    const moved = await fx.json('PATCH', `${BASE}/endpoints/${id}`, {
+      actor: admin,
+      body: { url: 'https://elsewhere.example.com/in' },
+    })
+    expect(moved.status).toBe(422)
+    expect(moved.body['issues']).toEqual([
+      expect.objectContaining({ path: ['events', 1], code: 'event_not_permitted' }),
+    ])
+    expect((await fx.rows('webhook_endpoints'))[0]?.['url']).toBe(HOOK_URL)
+    // The same URL (or other fields) asks nothing; the exporter may move it.
+    for (const body of [{ url: HOOK_URL }, { description: 'Renamed' }])
+      expect(
+        (await fx.json('PATCH', `${BASE}/endpoints/${id}`, { actor: admin, body })).status,
+      ).toBe(200)
+    expect(
+      (
+        await fx.json('PATCH', `${BASE}/endpoints/${id}`, {
+          actor: exporter,
+          body: { url: 'https://elsewhere.example.com/in' },
+        })
+      ).status,
+    ).toBe(200)
+    // A failed delivery of each event.
+    fx.http.fake({ '*': { status: 500 } })
+    await fx.inApp(() => fx.service().send('invoice.exported', { id: 7, total: 'secret-total' }))
+    await fx.inApp(() => fx.service().send('invoice.paid', { id: 8 }))
+    const [exported, paid] = await fx.rows('webhook_deliveries')
+    const exportedId = String(exported?.['uuid'])
+    const paidId = String(paid?.['uuid'])
+    fx.http.fake({ '*': { status: 200 } })
+    const sent = fx.http.recorded().length
+    // Retrying re-sends the data: refused without the permission, and nothing is sent.
+    const retry = await fx.json('POST', `${BASE}/deliveries/${exportedId}/retry`, { actor: admin })
+    expect(retry.status).toBe(403)
+    expect(fx.http.recorded()).toHaveLength(sent)
+    expect(
+      (await fx.json('POST', `${BASE}/deliveries/${paidId}/retry`, { actor: admin })).status,
+    ).toBe(202)
+    expect(
+      (await fx.json('POST', `${BASE}/deliveries/${exportedId}/retry`, { actor: exporter })).status,
+    ).toBe(202)
+    // The payload is that event's data: hidden without the permission.
+    const hidden = await fx.json('GET', `${BASE}/deliveries/${exportedId}`, { actor: admin })
+    expect(hidden.body['data']).toMatchObject({ payload: null, payloadHidden: true })
+    expect(JSON.stringify(hidden.body)).not.toContain('secret-total')
+    const shown = await fx.json('GET', `${BASE}/deliveries/${exportedId}`, { actor: exporter })
+    expect(shown.body['data']).toMatchObject({ payloadHidden: false })
+    expect(JSON.stringify(shown.body)).toContain('secret-total')
+    const plain = await fx.json('GET', `${BASE}/deliveries/${paidId}`, { actor: admin })
+    expect(plain.body['data']).toMatchObject({ payload: { data: { id: 8 } }, payloadHidden: false })
+  })
+
   it('without a PermissionProvider, an event that names a permission is closed to everyone', async () => {
     const fx = await app()
     expect(names((await fx.json('GET', `${BASE}/events`, { actor: exporter })).body)).toEqual([

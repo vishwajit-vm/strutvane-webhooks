@@ -94,13 +94,34 @@ describe('checkTarget (before every attempt)', () => {
 
   it('lets a public https URL through', () => {
     expect(checkTarget('https://hooks.example.com/in', rules)).toBeUndefined()
-    expect(checkTarget('https://203.0.113.7/in', rules)).toBeUndefined()
+    expect(
+      checkTarget('https://203.0.113.7/in', { ...rules, allowIpLiterals: true }),
+    ).toBeUndefined()
+  })
+
+  it('re-applies allowHttp and allowIpLiterals at send time (a saved URL after the setting changed)', () => {
+    // http on 443 was accepted while allowHttp was on: never sent in clear text once it is off.
+    expect(checkTarget('http://hooks.example.com:443/in', rules)).toBe('invalid_url')
+    expect(checkTarget('http://hooks.example.com/in', { ...rules, ports: [80, 443] })).toBe(
+      'invalid_url',
+    )
+    expect(
+      checkTarget('http://hooks.example.com/in', { ...rules, ports: [80], allowHttp: true }),
+    ).toBeUndefined()
+    expect(checkTarget('ftp://hooks.example.com:443/in', { ...rules, allowHttp: true })).toBe(
+      'invalid_url',
+    )
+    // A literal saved while allowIpLiterals was on is blocked (and its endpoint disabled) after.
+    expect(checkTarget('https://203.0.113.7/in', rules)).toBe('ssrf_blocked')
+    expect(checkTarget('https://[2001:db8::1]/in', rules)).toBe('ssrf_blocked')
   })
 
   it('refuses ports outside endpoints.ports as invalid_url (failed, not disabled)', () => {
     expect(checkTarget('https://hooks.example.com:8443/in', rules)).toBe('invalid_url')
     expect(checkTarget('http://hooks.example.com/in', rules)).toBe('invalid_url')
-    expect(checkTarget('http://hooks.example.com/in', { ...rules, ports: [80] })).toBeUndefined()
+    expect(
+      checkTarget('http://hooks.example.com/in', { ...rules, ports: [80], allowHttp: true }),
+    ).toBeUndefined()
     expect(checkTarget('nope', rules)).toBe('invalid_url')
     expect(effectivePort(new URL('http://a.example/'))).toBe(80)
     expect(effectivePort(new URL('https://a.example:8443/'))).toBe(8443)
@@ -113,6 +134,11 @@ describe('checkTarget (before every attempt)', () => {
       'https://intranet/in',
       'https://intranet./in',
       'https://api.internal/in',
+      // An empty label: a second trailing dot, or one in the middle.
+      'https://api.internal../in',
+      'https://localhost../in',
+      'https://intranet../in',
+      'https://a..example.com/in',
       'https://168.63.129.16/in',
       'https://[64:ff9b::a83f:8110]/in',
     ])
@@ -277,6 +303,35 @@ describe('URL rules when an endpoint is saved', () => {
     for (const url of ['https://intranet/in', 'https://intranet./in', 'https://Billing./in'])
       expect(codes(urlIssues(url, settings.endpoints)), url).toEqual(['url_host_not_allowed'])
     expect(urlIssues('https://hooks.example.com./in', settings.endpoints)).toEqual([])
+  })
+
+  it('refuses hosts with an empty label (two trailing dots, or two dots inside)', () => {
+    for (const url of [
+      'https://api.internal../in',
+      'https://localhost../in',
+      'https://intranet../in',
+      'https://a..example.com/in',
+      'https://hooks.example.com../in',
+    ])
+      expect(
+        urlIssues(url, settings.endpoints).map((i) => [i.code, i.params?.['reason']]),
+        url,
+      ).toEqual([['url_host_not_allowed', 'internal_name']])
+  })
+
+  it('refuses allow wildcards wider than two labels', () => {
+    for (const allow of [
+      ['*'],
+      ['*.com'],
+      ['*.'],
+      ['a.*.example.com'],
+      ['*.*.example.com'],
+      ['*.com.'],
+    ])
+      expect(() => resolveSettings({ endpoints: { allow } }), allow[0]).toThrow('endpoints.allow')
+    expect(
+      resolveSettings({ endpoints: { allow: ['*.hooks.example.com'] } }).endpoints.allow,
+    ).toEqual(['*.hooks.example.com'])
   })
 
   it('refuses the extra cloud address as a literal in every form when literals are allowed', () => {

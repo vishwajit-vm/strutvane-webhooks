@@ -31,6 +31,7 @@ import {
   type EngineName,
   endpoint,
   HOUR,
+  MINUTE,
   TENANT_A,
   TENANT_B,
   type WebhooksApp,
@@ -346,6 +347,29 @@ describe.each(ENGINES)(
         .recorded()
         .map((request) => Number(JSON.parse(String(request.body))['data']['id']))
       expect(sentIds).toEqual([...sentIds].sort((a, b) => a - b))
+    })
+
+    it('does not grow a backed-up queue: the sweep re-queues only overdue work, a cap per run', async () => {
+      const fx = await webhooksApp({ engine, tenancy: true, runtimeRole })
+      await endpoint(fx, {}, TENANT_A)
+      const { service, queue } = queuedService(fx, 3)
+      fx.http.fake({ '*': { status: 200 } })
+      for (let i = 0; i < 12; i++)
+        await fx.inApp(() => service.send('invoice.paid', { id: i }), TENANT_A)
+      // The workers never run: the jobs just sit there. Hand every delivery a job of its own
+      // (as if each had been queued), then sweep three times a minute apart.
+      await exec(fx, sql`UPDATE webhook_deliveries SET deferred_at = ${null}`, TENANT_A)
+      queue.length = 0
+      // Not overdue yet (a healthy queue claims them within an attempt): nothing re-queued.
+      await fx.inApp(() => service.sweep(), TENANT_A)
+      expect(queue).toHaveLength(0)
+      for (let run = 0; run < 3; run++) {
+        fx.clock.advance(2 * MINUTE)
+        await fx.inApp(() => service.sweep(), TENANT_A)
+      }
+      // At most a cap's worth per run, not one more job per waiting delivery per run.
+      expect(queue.length).toBeLessThanOrEqual(3 * 3)
+      expect(fx.http.recorded()).toHaveLength(0)
     })
 
     it('defers queued jobs that meet a full cap, and the sweep queues at most a cap per run', async () => {

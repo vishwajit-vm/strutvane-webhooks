@@ -3,7 +3,15 @@
  * writes, tenancy detection, idempotence, a clean uninstall, and that the written files work (the
  * migration replays, the config resolves, the policy denies).
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { replayInSandbox } from '@strutvane/framework/database'
@@ -217,6 +225,30 @@ describe('installer', () => {
     expect(refused.code).toBe('webhooks.install.scan_failed')
     expect(refused.message).toContain('app/models')
     expect(existsSync(join(root, CONFIG_PATH))).toBe(false)
+  })
+
+  it('follows linked folders (once each, so loops end) and refuses what it cannot check', async () => {
+    // A shared migrations folder linked in (a junction on Windows, a symlink elsewhere).
+    const shared = tempDir('webhooks-shared-')
+    writeFileSync(join(shared, 'hooks.ts'), "schema.create('webhook_endpoints', () => {})")
+    const root = skeleton()
+    symlinkSync(shared, join(root, 'database', 'migrations', 'shared'), 'junction')
+    const refused = await refusal(runInstaller(installer, { projectRoot: root }))
+    expect(refused.code).toBe('webhooks.install.table_clash')
+    expect(refused.message).toContain('database/migrations/shared/hooks.ts')
+    // A link back to its own parent: visited once, the scan ends, the install goes on.
+    const loop = skeleton()
+    symlinkSync(join(loop, 'database'), join(loop, 'database', 'migrations', 'up'), 'junction')
+    expect((await runInstaller(installer, { projectRoot: loop })).committed).toBe(true)
+    // Nested deeper than any real migrations folder: refused, not skipped.
+    const deep = skeleton()
+    const nested = join(deep, 'app', 'models', ...Array.from({ length: 10 }, (_, i) => `d${i}`))
+    mkdirSync(nested, { recursive: true })
+    writeFileSync(join(nested, 'm.ts'), "Model('webhook_tenants')")
+    const tooDeep = await refusal(runInstaller(installer, { projectRoot: deep }))
+    expect(tooDeep.code).toBe('webhooks.install.scan_failed')
+    expect(tooDeep.message).toContain('TOO_DEEP')
+    expect(existsSync(join(deep, CONFIG_PATH))).toBe(false)
   })
 
   it('finds table names in source text, and only table names', () => {

@@ -8,10 +8,11 @@
 import type { HttpClient } from '@strutvane/framework'
 import { EncrypterToken } from '@strutvane/framework'
 import { EventBusToken } from '@strutvane/framework/core'
-import { runWithoutTenant, sql, unsafeRaw } from '@strutvane/framework/database'
+import { currentTenant, runWithoutTenant, sql, unsafeRaw } from '@strutvane/framework/database'
 import { describe, expect, it } from 'vitest'
 import type { WebhookBus } from '../src/service.ts'
 import { verifySignature } from '../src/signature.ts'
+import { WebhookStore } from '../src/store.ts'
 import { endpoint, HOOK_URL, HOUR, MINUTE, type WebhooksApp, webhooksApp } from './helpers/app.ts'
 
 type RecordedRequest = ReturnType<HttpClient['recorded']>[number]
@@ -536,6 +537,36 @@ describe('pruning', () => {
     const detail = await fx.inApp(() => fx.service().findDelivery(String(rows[0]?.['uuid'])))
     expect(detail).toMatchObject({ status: 'succeeded', payload: null })
     expect(JSON.stringify(detail)).not.toContain('a@example.com')
+  })
+
+  it('never sends an empty body for a delivery whose payload is gone', async () => {
+    const fx = await webhooksApp({
+      settings: { events: { 'invoice.paid': {} }, delivery: { maxAttempts: 3 } },
+    })
+    await endpoint(fx)
+    fx.http.fake({ '*': { status: 500 } })
+    await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }))
+    expect(fx.http.recorded()).toHaveLength(1)
+    // A pending delivery whose payload was nulled (by hand, or a race with a prune).
+    await fx.inApp(() =>
+      runWithoutTenant('test', () =>
+        fx.connection.run(unsafeRaw('test', sql`UPDATE webhook_deliveries SET payload = NULL`)),
+      ),
+    )
+    fx.clock.advance(HOUR)
+    await sweep(fx)
+    expect(fx.http.recorded()).toHaveLength(1)
+    expect((await deliveries(fx))[0]).toMatchObject({
+      status: 'failed',
+      last_error: 'payload_missing',
+    })
+    // The store itself refuses to requeue it, whatever the caller read before (a prune between
+    // the read and the write).
+    const [row] = await deliveries(fx)
+    const store = new WebhookStore({ tenant: () => currentTenant() })
+    expect(await fx.inApp(() => store.requeue(String(row?.['id']), fx.clock.now()))).toBe(false)
+    expect((await deliveries(fx))[0]).toMatchObject({ status: 'failed' })
+    expect(fx.http.recorded()).toHaveLength(1)
   })
 
   it('refuses to retry a delivery whose payload was dropped', async () => {

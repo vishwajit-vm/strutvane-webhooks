@@ -237,6 +237,19 @@ describe('ping rate limit', () => {
     ).toBe(202)
     expect(fx.http.recorded()).toHaveLength(3)
   })
+
+  it('lets exactly one of several simultaneous pings through', async () => {
+    const fx = await webhooksApp()
+    const { id } = await endpoint(fx)
+    const statuses = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        fx.json('POST', `${BASE}/endpoints/${id}/ping`, { actor: admin }).then((r) => r.status),
+      ),
+    )
+    expect(statuses.filter((status) => status === 202)).toHaveLength(1)
+    expect(statuses.filter((status) => status === 429)).toHaveLength(4)
+    expect(await fx.rows('webhook_deliveries')).toHaveLength(1)
+  })
 })
 
 describe('replay store inside an app transaction on PostgreSQL', () => {

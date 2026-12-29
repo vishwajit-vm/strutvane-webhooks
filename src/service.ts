@@ -152,6 +152,7 @@ export interface WebhookServiceOptions {
  * view.enabled // true
  */
 export interface EndpointView {
+  /** The public id (a UUIDv7): the `{id}` in the admin API's URLs. */
   readonly id: string
   readonly url: string
   readonly description: string
@@ -174,7 +175,9 @@ export interface EndpointView {
  * view.status // 'succeeded'
  */
 export interface DeliveryView {
+  /** The public id (a UUIDv7). */
   readonly id: string
+  /** The endpoint's public id. */
   readonly endpointId: string
   readonly event: string
   readonly messageId: string
@@ -636,6 +639,7 @@ export class WebhookService {
         const wait = free <= 0
         const delivery = await store.insertDelivery({
           endpointId: endpoint.id,
+          uuid: this.#o.ids().toLowerCase(),
           event,
           messageId,
           payload: body,
@@ -939,7 +943,7 @@ export class WebhookService {
       try {
         await bus.emit(
           ENDPOINT_DISABLED_EVENT,
-          { endpointId, reason },
+          { endpointId: endpoint.uuid, reason },
           tenant === undefined ? {} : { tenantId: tenant },
         )
       } catch (error) {
@@ -1158,10 +1162,10 @@ export class WebhookService {
     return store.dueTenants(this.#o.now())
   }
 
-  /** One endpoint of the tenant. */
+  /** One endpoint of the tenant, by its public id (`EndpointView.id`, a UUID). */
   async findEndpoint(id: string): Promise<EndpointView | undefined> {
     this.#ready()
-    const endpoint = await this.#o.store.findEndpoint(id)
+    const endpoint = await this.#o.store.findEndpointByUuid(id)
     return endpoint === undefined ? undefined : endpointView(endpoint)
   }
 
@@ -1179,7 +1183,7 @@ export class WebhookService {
    *
    * @throws WebhooksError `webhooks_not_found`
    * @example
-   * await service.updateEndpoint('3', { enabled: true }, ctx.user)
+   * await service.updateEndpoint(endpoint.id, { enabled: true }, ctx.user)
    */
   async updateEndpoint(
     id: string,
@@ -1189,8 +1193,9 @@ export class WebhookService {
     this.#ready()
     const { store } = this.#o
     const now = this.#o.now()
-    const existing = await store.findEndpoint(id)
+    const existing = await store.findEndpointByUuid(id)
     if (existing === undefined) throw new WebhooksError('webhooks_not_found')
+    const key = existing.id
     const changes: Mutable<EndpointChanges> = {}
     if (patch.url !== undefined) changes.url = patch.url
     if (patch.description !== undefined) changes.description = patch.description
@@ -1199,7 +1204,7 @@ export class WebhookService {
       changes.disabled_reason = null
       changes.consecutive_failures = 0
     }
-    if (Object.keys(changes).length > 0 && !(await store.updateEndpoint(id, changes, now)))
+    if (Object.keys(changes).length > 0 && !(await store.updateEndpoint(key, changes, now)))
       throw new WebhooksError('webhooks_not_found')
     this.#forgetSubscriptions()
     if (patch.url !== undefined && patch.url !== existing.url)
@@ -1209,7 +1214,7 @@ export class WebhookService {
       this.#audit('endpoint.enabled', existing, actor)
     if (patch.enabled === false && (await this.#disable(existing, 'manual', now)))
       this.#audit('endpoint.disabled', existing, actor)
-    return this.#mustFind(id)
+    return this.#mustFind(key)
   }
 
   /**
@@ -1220,7 +1225,7 @@ export class WebhookService {
    *
    * @throws WebhooksError `webhooks_not_found`, `webhooks_conflict` (a concurrent rotation)
    * @example
-   * const { secret } = await service.rotateSecret('3', { keepPrevious: false }, ctx.user)
+   * const { secret } = await service.rotateSecret(endpoint.id, { keepPrevious: false }, ctx.user)
    */
   async rotateSecret(
     id: string,
@@ -1230,8 +1235,9 @@ export class WebhookService {
     this.#ready()
     const { store, box, settings } = this.#o
     const now = this.#o.now()
-    const existing = await store.findEndpoint(id)
+    const existing = await store.findEndpointByUuid(id)
     if (existing === undefined) throw new WebhooksError('webhooks_not_found')
+    const key = existing.id
     const secret = generateSecret()
     const overlapMs = settings.secrets.overlapHours * 3_600_000
     // An unreadable current secret is not kept as "previous": it could never sign anything.
@@ -1251,9 +1257,14 @@ export class WebhookService {
     // Only if the secret is still the one read above: of two rotations at once, the second gets
     // a 409 instead of silently returning a secret that was overwritten (never used to sign).
     if (
-      !(await store.updateEndpoint(id, changes, now, sql`${sql.id('secret')} = ${existing.secret}`))
+      !(await store.updateEndpoint(
+        key,
+        changes,
+        now,
+        sql`${sql.id('secret')} = ${existing.secret}`,
+      ))
     ) {
-      if ((await store.findEndpoint(id)) === undefined)
+      if ((await store.findEndpoint(key)) === undefined)
         throw new WebhooksError('webhooks_not_found')
       throw new WebhooksError('webhooks_conflict', {
         message: 'The secret was rotated at the same time by another request. Rotate again.',
@@ -1262,7 +1273,7 @@ export class WebhookService {
     // Rotating can re-enable an endpoint (secret_unreadable).
     this.#forgetSubscriptions()
     this.#audit('endpoint.secret_rotated', existing, actor, { keptPrevious: keep })
-    return { endpoint: await this.#mustFind(id), secret }
+    return { endpoint: await this.#mustFind(key), secret }
   }
 
   /**
@@ -1270,12 +1281,12 @@ export class WebhookService {
    *
    * @throws WebhooksError `webhooks_not_found`
    * @example
-   * await service.deleteEndpoint('3', ctx.user)
+   * await service.deleteEndpoint(endpoint.id, ctx.user)
    */
   async deleteEndpoint(id: string, actor: Actor | null = null): Promise<void> {
     this.#ready()
-    const existing = await this.#o.store.findEndpoint(id)
-    if (existing === undefined || !(await this.#o.store.deleteEndpoint(id)))
+    const existing = await this.#o.store.findEndpointByUuid(id)
+    if (existing === undefined || !(await this.#o.store.deleteEndpoint(existing.id)))
       throw new WebhooksError('webhooks_not_found')
     this.#forgetSubscriptions()
     this.#audit('endpoint.deleted', existing, actor)
@@ -1373,11 +1384,11 @@ export class WebhookService {
    *
    * @throws WebhooksError `webhooks_not_found`, `webhooks_conflict` (disabled)
    * @example
-   * await service.ping('3')
+   * await service.ping(endpoint.id)
    */
   async ping(id: string): Promise<SendResult> {
     this.#ready()
-    const endpoint = await this.#o.store.findEndpoint(id)
+    const endpoint = await this.#o.store.findEndpointByUuid(id)
     if (endpoint === undefined) throw new WebhooksError('webhooks_not_found')
     if (endpoint.disabledReason !== undefined)
       throw new WebhooksError('webhooks_conflict', {
@@ -1392,13 +1403,16 @@ export class WebhookService {
       throw new WebhooksError('webhooks_rate_limited')
     return this.#enqueue(
       PING_EVENT,
-      { endpointId: endpoint.id },
+      { endpointId: endpoint.uuid },
       { messageId: messageIdFor(this.#o.ids()) },
       async () => [endpoint],
     )
   }
 
-  /** A page of the tenant's deliveries, newest first. */
+  /**
+   * A page of the tenant's deliveries, newest first. `endpointId` and `cursor` are public ids; an
+   * endpoint id that isn't the team's gives an empty page (like one without deliveries).
+   */
   async listDeliveries(filters: {
     readonly endpointId: string | undefined
     readonly status: DeliveryStatus | undefined
@@ -1407,19 +1421,34 @@ export class WebhookService {
     readonly limit: number
   }): Promise<Page<DeliveryView>> {
     this.#ready()
-    const page = await this.#o.store.pageDeliveries(filters)
-    return { data: page.data.map(deliveryView), nextCursor: page.nextCursor }
+    const { store } = this.#o
+    let endpointId: string | undefined
+    if (filters.endpointId !== undefined) {
+      const endpoint = await store.findEndpointByUuid(filters.endpointId)
+      if (endpoint === undefined) return { data: [], nextCursor: null }
+      endpointId = endpoint.id
+    }
+    const page = await store.pageDeliveries({ ...filters, endpointId })
+    const uuids = await store.endpointUuids(page.data.map((delivery) => delivery.endpointId))
+    return {
+      data: page.data.map((delivery) =>
+        deliveryView(delivery, uuids.get(delivery.endpointId) ?? ''),
+      ),
+      nextCursor: page.nextCursor,
+    }
   }
 
-  /** One delivery with its payload and attempts. */
+  /** One delivery with its payload and attempts, by its public id (`DeliveryView.id`). */
   async findDelivery(id: string): Promise<DeliveryDetail | undefined> {
     this.#ready()
-    const delivery = await this.#o.store.findDelivery(id)
+    const { store } = this.#o
+    const delivery = await store.findDeliveryByUuid(id)
     if (delivery === undefined) return undefined
-    const attempts = await this.#o.store.attemptsOf(id, MAX_ATTEMPTS_LISTED)
+    const endpoint = await store.findEndpoint(delivery.endpointId)
+    const attempts = await store.attemptsOf(delivery.id, MAX_ATTEMPTS_LISTED)
     return {
-      ...deliveryView(delivery),
-      payload: parsedPayload(delivery.payload),
+      ...deliveryView(delivery, endpoint?.uuid ?? ''),
+      payload: delivery.payload === '' ? null : parsedPayload(delivery.payload),
       attemptLog: attempts.map(attemptView),
     }
   }
@@ -1429,21 +1458,24 @@ export class WebhookService {
    *
    * @throws WebhooksError `webhooks_not_found`, `webhooks_conflict`
    * @example
-   * await service.retryDelivery('42')
+   * await service.retryDelivery(delivery.id)
    */
   async retryDelivery(id: string): Promise<DeliveryView> {
     this.#ready()
     const { store } = this.#o
-    const delivery = await store.findDelivery(id)
+    const delivery = await store.findDeliveryByUuid(id)
     if (delivery === undefined) throw new WebhooksError('webhooks_not_found')
     const endpoint = await store.findEndpoint(delivery.endpointId)
     if (endpoint === undefined || endpoint.disabledReason !== undefined)
       throw new WebhooksError('webhooks_conflict')
-    if (!(await store.requeue(id, this.#o.now()))) throw new WebhooksError('webhooks_conflict')
-    await this.#dispatch(id)
-    const found = await store.findDelivery(id)
+    // A delivery whose payload was already nulled (payloadRetentionDays) has nothing to send.
+    if (delivery.payload === '') throw new WebhooksError('webhooks_conflict')
+    if (!(await store.requeue(delivery.id, this.#o.now())))
+      throw new WebhooksError('webhooks_conflict')
+    await this.#dispatch(delivery.id)
+    const found = await store.findDelivery(delivery.id)
     if (found === undefined) throw new WebhooksError('webhooks_not_found')
-    return deliveryView(found)
+    return deliveryView(found, endpoint.uuid)
   }
 
   async #mustFind(id: string): Promise<EndpointView> {
@@ -1485,7 +1517,7 @@ const iso = (ms: number | undefined): string | null =>
  */
 export function endpointView(endpoint: StoredEndpoint): EndpointView {
   return {
-    id: endpoint.id,
+    id: endpoint.uuid,
     url: endpoint.url,
     description: endpoint.description,
     events: endpoint.events,
@@ -1502,15 +1534,16 @@ export function endpointView(endpoint: StoredEndpoint): EndpointView {
 }
 
 /**
- * The API view of a delivery (without the payload).
+ * The API view of a delivery (without the payload). Both ids are public ones: the delivery's
+ * uuid and `endpointUuid`, its endpoint's.
  *
  * @example
- * deliveryView(stored).status
+ * deliveryView(stored, endpoint.uuid).status
  */
-export function deliveryView(delivery: StoredDelivery): DeliveryView {
+export function deliveryView(delivery: StoredDelivery, endpointUuid: string): DeliveryView {
   return {
-    id: delivery.id,
-    endpointId: delivery.endpointId,
+    id: delivery.uuid,
+    endpointId: endpointUuid,
     event: delivery.event,
     messageId: delivery.messageId,
     status: delivery.status,

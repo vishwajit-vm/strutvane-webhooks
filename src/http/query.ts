@@ -5,7 +5,7 @@
  * @module
  */
 import { WebhooksError } from '../errors.ts'
-import { isEventName } from '../names.ts'
+import { isEventName, publicId } from '../names.ts'
 import { DELIVERY_STATUSES, type DeliveryStatus } from '../store.ts'
 
 /** The default and largest page size. */
@@ -84,8 +84,25 @@ export function parseNoQuery(params: URLSearchParams): void {
 
 function idParam(value: string | undefined, name: string): string | undefined {
   if (value === undefined) return undefined
-  if (!/^[1-9][0-9]{0,15}$/.test(value)) bad(`${name} must be an id (a positive whole number)`)
-  return value
+  return publicIdOrBad(value, name)
+}
+
+/**
+ * The `{id}` of a route: an endpoint's or a delivery's public id (a UUID). Anything else is a
+ * `400`, never a lookup (RFC-0035 §8).
+ *
+ * @throws WebhooksError `webhooks_invalid_query`
+ * @example
+ * const id = parsePathId(ctx.param('id'))
+ */
+export function parsePathId(value: string | undefined): string {
+  return publicIdOrBad(value ?? '', 'id')
+}
+
+function publicIdOrBad(value: string, name: string): string {
+  const id = publicId(value)
+  if (id === undefined) bad(`${name} must be an id such as 0193b2a4-c0de-7000-8000-00000000000a`)
+  return id
 }
 
 function limitParam(value: string | undefined): number {

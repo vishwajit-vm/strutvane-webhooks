@@ -177,7 +177,7 @@ function eventsOf(
     return undefined
   }
   if (value.length > MAX_SUBSCRIPTIONS) {
-    issues.push(issue(['events'], 'too_many', { max: MAX_SUBSCRIPTIONS }, 'events'))
+    issues.push(issue(['events'], 'too_many_events', { max: MAX_SUBSCRIPTIONS }, 'events'))
     return undefined
   }
   const before = issues.length
@@ -185,7 +185,7 @@ function eventsOf(
   value.forEach((name: unknown, index) => {
     if (typeof name !== 'string') issues.push(issue(['events', index], 'invalid_type', {}, 'event'))
     else if (!Object.hasOwn(settings.events, name))
-      issues.push(issue(['events', index], 'unknown_event', {}, 'event'))
+      issues.push(issue(['events', index], 'event_not_listed', {}, 'event'))
     else if (seen.has(name)) issues.push(issue(['events', index], 'duplicate', {}, 'event'))
     else seen.add(name)
   })

@@ -11,6 +11,7 @@ import {
   ATTEMPT_NUMBER_INDEX,
   COLUMN_NAME,
   DELIVERY_MESSAGE_INDEX,
+  DELIVERY_UUID_INDEX,
   ENDPOINT_SLOT_INDEX,
   ENDPOINT_UUID_INDEX,
   RECEIPT_INDEX,
@@ -211,7 +212,8 @@ export function migrationSource(tenancy: boolean, column = 'tenant_id'): string 
 //   encrypted with the app key, bound to that uuid (never shown again after creation); an endpoint
 //   is enabled while disabled_reason is null. slot (1 to endpoints.maxPerTenant, unique per
 //   tenant) makes the endpoint cap hold under concurrent creates.
-// - webhook_deliveries: one row per message and endpoint; payload is the exact body signed.
+// - webhook_deliveries: one row per message and endpoint (uuid: its public id, UUIDv7); payload
+//   is the exact body signed, nulled after payloadRetentionDays.
 //   deferred_at is set while a delivery waits for its team's in-flight cap; series_start is the
 //   attempt count when the current series began (a manual retry starts a new one).
 //   (registered_at, changed_at and queued_at: created_at/updated_at are the framework's own.)
@@ -250,10 +252,11 @@ ${tenant}        t.string('uuid', 36)
       'webhook_deliveries',
       (t) => {
         t.id()
-${tenant}        t.bigInteger('endpoint_id')
+${tenant}        t.string('uuid', 36)
+        t.bigInteger('endpoint_id')
         t.string('event', 128)
         t.string('message_id', 64)
-        t.text('payload')
+        t.text('payload').nullable()
         t.string('status', 16)
         t.integer('attempts')
         t.integer('series_start')
@@ -264,6 +267,7 @@ ${tenant}        t.bigInteger('endpoint_id')
         t.string('last_error', 32).nullable()
         t.bigInteger('queued_at')
         t.bigInteger('finished_at').nullable()
+        t.unique([${lead}'uuid'], '${DELIVERY_UUID_INDEX.name}')
         t.unique([${lead}'endpoint_id', 'message_id'], '${DELIVERY_MESSAGE_INDEX.name}')
         t.index([${lead}'status', 'next_attempt_at'])
         t.index([${lead}'endpoint_id'])

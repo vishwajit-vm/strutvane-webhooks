@@ -156,19 +156,18 @@ export const ISSUE_MESSAGES: Readonly<Record<string, string>> = Object.freeze({
   unknown_key: 'This field is not accepted.',
   empty: 'The :attribute is empty.',
   too_long: 'The :attribute may have at most :max characters.',
-  too_many: 'At most :max items are accepted.',
+  too_many_events: 'At most :max events are accepted.',
   invalid_characters: 'The :attribute contains control characters.',
   invalid_url: 'The :attribute must be an absolute URL.',
-  insecure_url: 'The :attribute must use https.',
+  url_scheme_not_allowed:
+    'The :attribute must use https (http only when endpoints.allowHttp is on in config/webhooks.ts).',
   url_credentials: 'The :attribute may not contain a user name or password.',
   url_fragment: 'The :attribute may not contain a fragment (#…).',
-  ip_literal: 'The :attribute must use a host name, not an IP address.',
-  internal_host: 'The :attribute points at a local or internal host name.',
   url_host_not_allowed:
-    'The :attribute points at a host webhooks may not reach (this app, or a cloud host address).',
+    'The :attribute must use a public host name that webhooks may reach (not an IP address, a local or internal name, or this app).',
   url_port_not_allowed:
     'The :attribute uses a port webhooks may not reach (allowed ports: endpoints.ports in config/webhooks.ts).',
-  unknown_event: 'This event is not in the catalogue.',
+  event_not_listed: 'This event is not in the catalogue.',
   event_not_permitted: 'You may not subscribe endpoints to this event.',
   duplicate: 'This value is listed twice.',
   nothing_to_change: 'Give at least one field to change.',
@@ -181,7 +180,7 @@ export const MAX_ISSUES = 20
  * One issue with its message from the catalog.
  *
  * @example
- * issue(['url'], 'insecure_url', {}, 'url')
+ * issue(['url'], 'url_scheme_not_allowed', {}, 'url')
  */
 export function issue(
   path: readonly (string | number)[],
@@ -254,7 +253,7 @@ export function isWebhooksError(value: unknown): value is WebhooksError {
  * A validation error for a list of issues.
  *
  * @example
- * throw invalid([issue(['events'], 'too_many', { max: 50 })])
+ * throw invalid([issue(['events'], 'too_many_events', { max: 50 })])
  */
 export function invalid(issues: readonly ValidationIssue[]): WebhooksError {
   return new WebhooksError('webhooks_validation_failed', { issues })

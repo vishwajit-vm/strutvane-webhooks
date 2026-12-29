@@ -14,7 +14,7 @@
  * @module
  */
 import { type SqlFragment, sql } from '@strutvane/framework/database'
-import { isTransientConflict, isUniqueViolationOn } from './errors.ts'
+import { isTransientConflict, isUniqueViolationOn, WebhooksError } from './errors.ts'
 import {
   ATTEMPT_NUMBER_INDEX,
   ATTEMPTS_TABLE,
@@ -22,6 +22,7 @@ import {
   DELIVERY_MESSAGE_INDEX,
   ENDPOINT_SLOT_INDEX,
   ENDPOINTS_TABLE,
+  publicId,
   TENANT_KEY_INDEX,
   TENANTS_TABLE,
 } from './names.ts'
@@ -92,9 +93,12 @@ export interface StoredEndpoint {
  */
 export interface StoredDelivery {
   readonly id: string
+  /** The public id (UUIDv7): the id in every URL. */
+  readonly uuid: string
   readonly endpointId: string
   readonly event: string
   readonly messageId: string
+  /** The signed body; `''` once nulled after `payloadRetentionDays`. */
   readonly payload: string
   readonly status: DeliveryStatus
   readonly attempts: number
@@ -401,7 +405,28 @@ export class WebhookStore {
     })
   }
 
-  /** One endpoint of the tenant, or `undefined`. */
+  /** One endpoint of the tenant by its public id (a UUID), or `undefined`. */
+  async findEndpointByUuid(uuid: string): Promise<StoredEndpoint | undefined> {
+    const key = publicId(uuid)
+    if (key === undefined) return undefined
+    const row = await this.#endpoints.query().where('uuid', key).first()
+    return row === undefined ? undefined : toEndpoint(row)
+  }
+
+  /**
+   * The public ids of the tenant's endpoints with these internal ids (for delivery views, which
+   * name their endpoint by its public id). One query, whatever the number of ids.
+   */
+  async endpointUuids(ids: readonly string[]): Promise<Map<string, string>> {
+    const keys = [...new Set(ids)].map(idNumber).filter((key) => key !== undefined)
+    const found = new Map<string, string>()
+    if (keys.length === 0) return found
+    const rows = await this.#endpoints.query().whereIn('id', keys).get()
+    for (const row of rows) found.set(String(row['id']), String(row['uuid'] ?? ''))
+    return found
+  }
+
+  /** One endpoint of the tenant by its internal id, or `undefined`. */
   async findEndpoint(id: string): Promise<StoredEndpoint | undefined> {
     const key = idNumber(id)
     if (key === undefined) return undefined
@@ -412,8 +437,7 @@ export class WebhookStore {
   /** A page of the tenant's endpoints, newest first. */
   async pageEndpoints(cursor: string | undefined, limit: number): Promise<Page<StoredEndpoint>> {
     let query: RowQuery = this.#endpoints.query()
-    const before = cursor === undefined ? undefined : idNumber(cursor)
-    if (before !== undefined) query = query.where('id', '<', before)
+    if (cursor !== undefined) query = query.where('id', '<', await anchor(this.#endpoints, cursor))
     const rows = await query
       .orderBy('id', 'desc')
       .limit(limit + 1)
@@ -655,6 +679,7 @@ export class WebhookStore {
   async insertDelivery(values: {
     readonly endpointId: string
     readonly event: string
+    readonly uuid: string
     readonly messageId: string
     readonly payload: string
     readonly now: number
@@ -663,6 +688,7 @@ export class WebhookStore {
     try {
       const row = await this.transaction(() =>
         this.#deliveries.forceCreate({
+          uuid: values.uuid,
           endpoint_id: Number(values.endpointId),
           event: values.event,
           message_id: values.messageId,
@@ -687,7 +713,15 @@ export class WebhookStore {
     }
   }
 
-  /** One delivery of the tenant, or `undefined`. */
+  /** One delivery of the tenant by its public id (a UUID), or `undefined`. */
+  async findDeliveryByUuid(uuid: string): Promise<StoredDelivery | undefined> {
+    const key = publicId(uuid)
+    if (key === undefined) return undefined
+    const row = await this.#deliveries.query().where('uuid', key).first()
+    return row === undefined ? undefined : toDelivery(row)
+  }
+
+  /** One delivery of the tenant by its internal id, or `undefined`. */
   async findDelivery(id: string): Promise<StoredDelivery | undefined> {
     const key = idNumber(id)
     if (key === undefined) return undefined
@@ -695,7 +729,10 @@ export class WebhookStore {
     return row === undefined ? undefined : toDelivery(row)
   }
 
-  /** A page of the tenant's deliveries, newest first, with optional filters. */
+  /**
+   * A page of the tenant's deliveries, newest first, with optional filters. `endpointId` is the
+   * endpoint's internal id (the service resolves the public one); the cursor is a public id.
+   */
   async pageDeliveries(filters: {
     readonly endpointId: string | undefined
     readonly status: DeliveryStatus | undefined
@@ -711,8 +748,8 @@ export class WebhookStore {
     }
     if (filters.status !== undefined) query = query.where('status', filters.status)
     if (filters.event !== undefined) query = query.where('event', filters.event)
-    const before = filters.cursor === undefined ? undefined : idNumber(filters.cursor)
-    if (before !== undefined) query = query.where('id', '<', before)
+    if (filters.cursor !== undefined)
+      query = query.where('id', '<', await anchor(this.#deliveries, filters.cursor))
     const rows = await query
       .orderBy('id', 'desc')
       .limit(filters.limit + 1)
@@ -1007,14 +1044,36 @@ export function idNumber(value: string): number | undefined {
   return Number.isSafeInteger(n) ? n : undefined
 }
 
-function page<T extends { readonly id: string }>(
+/**
+ * A page of rows; the next cursor is the last row's **public** id (an auto-increment id in a
+ * cursor would show how many rows the app has).
+ */
+function page<T extends { readonly uuid: string }>(
   rows: readonly ModelRow[],
   limit: number,
   map: (row: ModelRow) => T,
 ): Page<T> {
   const data = rows.slice(0, limit).map(map)
   const last = data.at(-1)
-  return { data, nextCursor: rows.length > limit && last !== undefined ? last.id : null }
+  return { data, nextCursor: rows.length > limit && last !== undefined ? last.uuid : null }
+}
+
+/**
+ * The internal id a cursor (the public id of the last row of the previous page) stands for, in
+ * the current tenant. A cursor whose row is gone (deleted or pruned since) or belongs to another
+ * team is refused the same way as a malformed one, so a cursor can't be used to probe ids.
+ *
+ * @throws WebhooksError `webhooks_invalid_query`
+ */
+async function anchor(model: RowModel, cursor: string): Promise<number> {
+  const key = publicId(cursor)
+  const row = key === undefined ? undefined : await model.query().where('uuid', key).first()
+  const id = row === undefined ? undefined : idNumber(String(row['id']))
+  if (id === undefined)
+    throw new WebhooksError('webhooks_invalid_query', {
+      message: 'The cursor is not valid (any more): start again from the first page.',
+    })
+  return id
 }
 
 function events(value: unknown): readonly string[] {
@@ -1065,6 +1124,7 @@ function toDelivery(row: ModelRow): StoredDelivery {
   const status = String(row['status'] ?? 'failed')
   return {
     id: String(row['id']),
+    uuid: String(row['uuid'] ?? ''),
     endpointId: String(row['endpoint_id']),
     event: String(row['event'] ?? ''),
     messageId: String(row['message_id'] ?? ''),

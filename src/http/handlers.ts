@@ -8,8 +8,10 @@
  * 2. tenancy on and no team: `403 webhooks_tenant_required`;
  * 3. the policy's `viewAny` denies: `403` (before any lookup, so ids of other teams and ids that
  *    don't exist look alike);
- * 4. the endpoint or delivery isn't the team's: `404` (the ORM's tenant scope and, on PostgreSQL,
- *    row-level security only find the team's own rows);
+ * 4. the `{id}` isn't a public id (a UUID): `400 webhooks_invalid_query`; the endpoint or
+ *    delivery isn't the team's: `404` (the ORM's tenant scope and, on PostgreSQL, row-level
+ *    security only find the team's own rows). Ids in URLs, filters and cursors are always the
+ *    public UUIDv7 ids, never auto-increment ones (which would show a team's volume);
  * 5. the ability for a change denies: `403`.
  *
  * Subscribing an endpoint to an event whose catalogue entry names a `permission` (on create, or a
@@ -30,7 +32,7 @@ import { checkCreate, checkRotate, checkUpdate } from '../input.ts'
 import { may } from '../policy.ts'
 import type { WebhookService } from '../service.ts'
 import { isPlainObject } from '../settings.ts'
-import { parseDeliveriesQuery, parseEndpointsQuery, parseNoQuery } from './query.ts'
+import { parseDeliveriesQuery, parseEndpointsQuery, parseNoQuery, parsePathId } from './query.ts'
 import { json, problem, problemFrom } from './respond.ts'
 
 /** What the handlers are built from. */
@@ -88,12 +90,12 @@ export function createHandlers(options: HandlerOptions): WebhookHandlers {
     }
   }
 
-  /** The endpoint in the URL (the team's own), or the same 404 for every other reason. */
-  const endpointOf = async (ctx: HttpContext, service: WebhookService) => {
-    const found = await service.findEndpoint(ctx.param('id'))
-    if (found === undefined) return undefined
-    return found
-  }
+  /**
+   * The endpoint in the URL (the team's own), or the same 404 for every other reason. The `{id}`
+   * is its public id: a malformed one is a 400 before any lookup.
+   */
+  const endpointOf = (ctx: HttpContext, service: WebhookService) =>
+    service.findEndpoint(parsePathId(ctx.param('id')))
 
   /**
    * Refuse the events of `events` that `user` may not subscribe to (a `permission` the app's
@@ -213,14 +215,14 @@ export function createHandlers(options: HandlerOptions): WebhookHandlers {
     showDelivery: (ctx) =>
       serve(ctx, async (_user, _registry, service) => {
         parseNoQuery(ctx.query)
-        const delivery = await service.findDelivery(ctx.param('id'))
+        const delivery = await service.findDelivery(parsePathId(ctx.param('id')))
         if (delivery === undefined) return problem('webhooks_not_found')
         return json(200, { data: delivery })
       }),
     retryDelivery: (ctx) =>
       serve(ctx, async (user, registry, service) => {
         parseNoQuery(ctx.query)
-        const delivery = await service.findDelivery(ctx.param('id'))
+        const delivery = await service.findDelivery(parsePathId(ctx.param('id')))
         if (delivery === undefined) return problem('webhooks_not_found')
         const endpoint = await service.findEndpoint(delivery.endpointId)
         if (endpoint === undefined) return problem('webhooks_not_found')

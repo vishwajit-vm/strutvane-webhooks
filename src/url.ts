@@ -104,7 +104,7 @@ export function urlIssues(
   const url = new URL(value)
   const issues: ValidationIssue[] = []
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && rules.allowHttp))
-    issues.push(issue(path, url.protocol === 'http:' ? 'insecure_url' : 'invalid_url', {}, 'url'))
+    issues.push(issue(path, 'url_scheme_not_allowed', {}, 'url'))
   if (url.username !== '' || url.password !== '')
     issues.push(issue(path, 'url_credentials', {}, 'url'))
   if (value.includes('#')) issues.push(issue(path, 'url_fragment', {}, 'url'))
@@ -115,12 +115,25 @@ export function urlIssues(
   const host = url.hostname.toLowerCase().replace(/\.$/, '')
   const addresses = new AddressRules(rules)
   if (isIpLiteral(host)) {
-    if (!rules.allowIpLiterals) issues.push(issue(path, 'ip_literal', {}, 'url'))
-    else if (addresses.refusesAddress(host))
-      issues.push(issue(path, 'url_host_not_allowed', {}, 'url'))
-  } else if (isInternalName(host)) issues.push(issue(path, 'internal_host', {}, 'url'))
-  else if (addresses.refusesHost(host)) issues.push(issue(path, 'url_host_not_allowed', {}, 'url'))
+    if (!rules.allowIpLiterals) issues.push(hostIssue(path, 'ip_literal'))
+    else if (addresses.refusesAddress(host)) issues.push(hostIssue(path, 'refused_address'))
+  } else if (isInternalName(host)) issues.push(hostIssue(path, 'internal_name'))
+  else if (addresses.refusesHost(host)) issues.push(hostIssue(path, 'refused_address'))
   return issues
+}
+
+/**
+ * Why a host is refused, in `url_host_not_allowed`'s `params.reason` (RFC-0035 §8 has one issue
+ * code for every refused host; the reason tells a form which hint to show):
+ *
+ * - `ip_literal`: an IP address while `endpoints.allowIpLiterals` is off;
+ * - `internal_name`: `localhost`, `*.local`, `*.internal`, a single-label name…;
+ * - `refused_address`: this app's own host, or an address deliveries never reach.
+ */
+export type HostRefusal = 'ip_literal' | 'internal_name' | 'refused_address'
+
+function hostIssue(path: readonly string[], reason: HostRefusal): ValidationIssue {
+  return issue(path, 'url_host_not_allowed', { reason }, 'url')
 }
 
 /**

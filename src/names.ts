@@ -59,6 +59,13 @@ export const ENDPOINT_UUID_INDEX: UniqueIndex = Object.freeze({
   columns: Object.freeze(['uuid']),
 })
 
+/** `(tenant, uuid)` on the deliveries: the delivery's public id. */
+export const DELIVERY_UUID_INDEX: UniqueIndex = Object.freeze({
+  table: 'webhook_deliveries',
+  name: 'webhook_deliveries_uuid_unique',
+  columns: Object.freeze(['uuid']),
+})
+
 /** `(tenant, endpoint_id, message_id)`: one delivery per message and endpoint. */
 export const DELIVERY_MESSAGE_INDEX: UniqueIndex = Object.freeze({
   table: 'webhook_deliveries',
@@ -148,6 +155,20 @@ export const UUID: RegExp = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0
  */
 export function isTenantId(value: unknown): value is string {
   return typeof value === 'string' && UUID.test(value)
+}
+
+/**
+ * The public id in a URL, a query parameter or a cursor (RFC-0035 §4, §8): a UUID, lower-cased
+ * (the package stores them lower-case), or `undefined` for anything else. Endpoints and
+ * deliveries are only ever addressed by this id, never by their auto-increment one, so the API
+ * never shows how many rows a team (or the whole app) has.
+ *
+ * @example
+ * publicId('0193B2A4-C0DE-7000-8000-00000000000A') // '0193b2a4-c0de-7000-8000-00000000000a'
+ * publicId('42') // undefined
+ */
+export function publicId(value: unknown): string | undefined {
+  return typeof value === 'string' && UUID.test(value) ? value.toLowerCase() : undefined
 }
 
 /**

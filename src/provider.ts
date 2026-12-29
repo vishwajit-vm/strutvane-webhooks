@@ -253,11 +253,13 @@ export class WebhooksServiceProvider extends ServiceProvider {
     }
     if (container.has(ScreenRegistryToken) && settings.routes) {
       const screens = container.make(ScreenRegistryToken).for(WEBHOOKS_PACKAGE)
-      for (const registration of webhookScreens(
-        settings.path,
-        () => app.make(PolicyRegistryToken),
+      for (const registration of webhookScreens({
+        path: settings.path,
+        uiPath: settings.uiPath,
+        permission: settings.permissions.view,
+        policies: () => app.make(PolicyRegistryToken),
         tenancy,
-      ))
+      }))
         screens.add(registration)
     }
   }

@@ -121,6 +121,11 @@ export default defineConfig(() => ({
   /** Days finished deliveries are kept (webhooks:prune). */
   retentionDays: 30,
   /**
+   * Days finished deliveries keep their payload (the signed body, which may hold customer data);
+   * webhooks:prune nulls it after that. Such a delivery stays in the log but can't be retried.
+   */
+  payloadRetentionDays: 7,
+  /**
    * Senders whose webhooks you receive, for verifiedWebhook('<source>', handler). Read secrets
    * from .env, for example:
    *   billing: { secrets: [env.string('BILLING_WEBHOOK_SECRET', '')] },
@@ -128,6 +133,12 @@ export default defineConfig(() => ({
    */
   incoming: {},
   path: '/api/_webhooks',
+  /**
+   * The admin screens (@strutvane/ui): where they live, and the permission they need (grant it to
+   * the roles that look after webhooks; the WebhookEndpoint policy's viewAny applies too).
+   */
+  uiPath: '/webhooks',
+  permissions: { view: 'webhooks.view' },
 }))
 `
 

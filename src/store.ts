@@ -132,6 +132,19 @@ export interface StoredAttempt {
   readonly error: string | undefined
 }
 
+/**
+ * What one prune of a tenant did.
+ *
+ * @example
+ * const { deliveries, payloads } = await store.prune(before, payloadBefore)
+ */
+export interface PruneResult {
+  /** Finished deliveries deleted (with their attempts). */
+  readonly deliveries: number
+  /** Finished deliveries whose payload was nulled. */
+  readonly payloads: number
+}
+
 /** One page of rows, newest first. */
 export interface Page<T> {
   readonly data: readonly T[]
@@ -982,14 +995,17 @@ export class WebhookStore {
   }
 
   /**
-   * Delete finished deliveries (and their attempts) that finished before `before`. The number of
-   * deliveries deleted.
+   * Delete finished deliveries (and their attempts) that finished before `before`, and null the
+   * payload of finished deliveries that finished before `payloadBefore` (RFC-0035 §4
+   * `payloadRetentionDays`: the signed body may hold customer data; the log row stays useful
+   * without it). Pending and sending deliveries are never touched: they still need their body.
    */
-  async prune(before: number): Promise<number> {
+  async prune(before: number, payloadBefore: number = before): Promise<PruneResult> {
     return this.transaction(async () => {
       const model = this.#deliveries
       const tenant = tenantCondition(model, this.#tenant())
-      const finished = sql`${tenant.where}${sql.id('status')} IN (${'succeeded'}, ${'failed'}, ${'cancelled'}) AND ${sql.id('finished_at')} < ${before}`
+      const done = sql`${sql.id('status')} IN (${'succeeded'}, ${'failed'}, ${'cancelled'})`
+      const finished = sql`${tenant.where}${done} AND ${sql.id('finished_at')} < ${before}`
       await runStatement(
         model,
         'webhooks: prune old attempts',
@@ -1002,7 +1018,13 @@ export class WebhookStore {
         sql`DELETE FROM ${sql.id(DELIVERIES_TABLE)} WHERE ${finished}`,
         tenant.options,
       )
-      return result.rowsAffected
+      const nulled = await runStatement(
+        model,
+        'webhooks: drop the payloads of old finished deliveries',
+        sql`UPDATE ${sql.id(DELIVERIES_TABLE)} SET ${sql.id('payload')} = NULL WHERE ${tenant.where}${done} AND ${sql.id('finished_at')} < ${payloadBefore} AND ${sql.id('payload')} IS NOT NULL`,
+        tenant.options,
+      )
+      return { deliveries: result.rowsAffected, payloads: nulled.rowsAffected }
     })
   }
 }

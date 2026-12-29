@@ -7,10 +7,14 @@
  * The screens are read-only: 0.5 has no form screen type (RFC-0035 §11 gap 6), so endpoints are
  * created, changed and rotated through the API (or the app's own pages).
  *
+ * They live under `uiPath` (default `/webhooks`) and need `permissions.view` (default
+ * `webhooks.view`), both from `config/webhooks.ts` (RFC-0035 §9).
+ *
  * @module
  */
 import type { PolicyRegistry } from '@strutvane/framework'
 import type {
+  Permission,
   ScreenRegistration,
   ScreenText,
   ScreenVisibilityContext,
@@ -18,6 +22,7 @@ import type {
 } from '@strutvane/framework/contracts'
 import { DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE } from './http/query.ts'
 import { may } from './policy.ts'
+import { DEFAULT_UI_PATH } from './settings.ts'
 import { DELIVERY_STATUSES } from './store.ts'
 
 /** The package name screens are registered under. */
@@ -32,17 +37,20 @@ function t(key: string): ScreenText {
 }
 
 /**
- * The endpoints screen.
+ * The endpoints screen, at `uiPath`, reading the API under `path`.
  *
  * @example
  * endpointsScreen('/api/_webhooks').list.endpoint // '/api/_webhooks/endpoints'
  */
-export function endpointsScreen(path: string): TableTimelineScreen<ScreenText> {
+export function endpointsScreen(
+  path: string,
+  uiPath: string = DEFAULT_UI_PATH,
+): TableTimelineScreen<ScreenText> {
   return {
     id: ENDPOINTS_SCREEN_ID,
     type: 'table-timeline',
     typeVersion: 1,
-    path: '/webhooks',
+    path: uiPath,
     title: t('webhooks.screen.title'),
     description: t('webhooks.screen.description'),
     nav: { group: t('webhooks.screen.group'), icon: 'webhook', order: 40 },
@@ -90,17 +98,20 @@ export function endpointsScreen(path: string): TableTimelineScreen<ScreenText> {
 }
 
 /**
- * The deliveries screen.
+ * The deliveries screen, at `uiPath/deliveries`, reading the API under `path`.
  *
  * @example
  * deliveriesScreen('/api/_webhooks').detail?.endpoint // '/api/_webhooks/deliveries/{id}'
  */
-export function deliveriesScreen(path: string): TableTimelineScreen<ScreenText> {
+export function deliveriesScreen(
+  path: string,
+  uiPath: string = DEFAULT_UI_PATH,
+): TableTimelineScreen<ScreenText> {
   return {
     id: DELIVERIES_SCREEN_ID,
     type: 'table-timeline',
     typeVersion: 1,
-    path: '/webhooks/deliveries',
+    path: `${uiPath}/deliveries`,
     title: t('webhooks.deliveries.title'),
     description: t('webhooks.deliveries.description'),
     nav: { group: t('webhooks.screen.group'), icon: 'send', order: 41 },
@@ -136,7 +147,8 @@ export function deliveriesScreen(path: string): TableTimelineScreen<ScreenText> 
           label: t(`webhooks.status.${status}`),
         })),
       },
-      { kind: 'text', param: 'endpoint', label: t('webhooks.filter.endpoint'), maxLength: 16 },
+      // An endpoint's public id (a UUID, 36 characters).
+      { kind: 'text', param: 'endpoint', label: t('webhooks.filter.endpoint'), maxLength: 36 },
       { kind: 'text', param: 'event', label: t('webhooks.filter.event'), maxLength: 128 },
     ],
     detail: {
@@ -153,29 +165,37 @@ export function deliveriesScreen(path: string): TableTimelineScreen<ScreenText> 
   }
 }
 
-/**
- * The permission a tenant-facing screen needs (RFC-0016 §8 answer 5: the framework refuses a
- * tenant screen with only a `visible` check). Grant it to the roles that manage webhooks.
- */
-export const SCREEN_PERMISSION = 'webhooks.manage'
+/** What {@link webhookScreens} builds the registrations from. */
+export interface WebhookScreensOptions {
+  /** The admin API's path (`path` in `config/webhooks.ts`). */
+  readonly path: string
+  /** Where the screens live in the UI (`uiPath`, default `/webhooks`). */
+  readonly uiPath: string
+  /**
+   * The permission the screens need (`permissions.view`, default `webhooks.view`; RFC-0016 §8
+   * answer 5: the framework refuses a tenant screen with only a `visible` check). Grant it to
+   * the roles that look after webhooks.
+   */
+  readonly permission: Permission
+  readonly policies: () => PolicyRegistry
+  readonly tenancy: boolean
+}
 
 /**
- * The registrations the provider adds: tenant screens (or any, without tenancy), shown to people
- * with the `webhooks.manage` permission whom the `WebhookEndpoint` policy also lets `viewAny`.
+ * The registrations the provider adds through `ScreenRegistryToken.for('@strutvane/webhooks')`:
+ * tenant screens (or any, without tenancy), shown to people with the view permission whom the
+ * `WebhookEndpoint` policy also lets `viewAny`. The API's own checks still apply to every request.
  *
  * @example
- * registry.for(WEBHOOKS_PACKAGE).add(...webhookScreens('/api/_webhooks', () => policies, true))
+ * registry.for(WEBHOOKS_PACKAGE).add(...webhookScreens({ path, uiPath, permission, policies, tenancy }))
  */
-export function webhookScreens(
-  path: string,
-  policies: () => PolicyRegistry,
-  tenancy: boolean,
-): ScreenRegistration[] {
+export function webhookScreens(options: WebhookScreensOptions): ScreenRegistration[] {
+  const { path, uiPath, permission, policies } = options
   const visible = (context: ScreenVisibilityContext): Promise<boolean> =>
     may(policies(), 'viewAny', context.actor, {})
-  const audience = tenancy ? 'tenant' : 'any'
+  const audience = options.tenancy ? 'tenant' : 'any'
   return [
-    { screen: endpointsScreen(path), permission: SCREEN_PERMISSION, visible, audience },
-    { screen: deliveriesScreen(path), permission: SCREEN_PERMISSION, visible, audience },
+    { screen: endpointsScreen(path, uiPath), permission, visible, audience },
+    { screen: deliveriesScreen(path, uiPath), permission, visible, audience },
   ]
 }

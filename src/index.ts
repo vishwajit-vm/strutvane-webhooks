@@ -102,8 +102,8 @@ export {
   deliveriesScreen,
   ENDPOINTS_SCREEN_ID,
   endpointsScreen,
-  SCREEN_PERMISSION,
   WEBHOOKS_PACKAGE,
+  type WebhookScreensOptions,
   webhookScreens,
 } from './screens.ts'
 export { SECRET_PURPOSE, SecretBox, secretPurpose } from './secrets.ts'
@@ -141,6 +141,9 @@ export {
   CONFIG_KEY,
   DEFAULT_BACKOFF,
   DEFAULT_PATH,
+  DEFAULT_PAYLOAD_RETENTION_DAYS,
+  DEFAULT_UI_PATH,
+  DEFAULT_VIEW_PERMISSION,
   type EventSettings,
   type IncomingSettings,
   incomingSecrets,
@@ -172,6 +175,7 @@ export {
   type EndpointChanges,
   idNumber,
   type Page,
+  type PruneResult,
   type StoredAttempt,
   type StoredDelivery,
   type StoredEndpoint,

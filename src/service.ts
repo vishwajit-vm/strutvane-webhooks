@@ -46,11 +46,15 @@ import type {
   DeliveryStatus,
   EndpointChanges,
   Page,
+  PruneResult,
   StoredAttempt,
   StoredDelivery,
   StoredEndpoint,
   WebhookStore,
 } from './store.ts'
+
+/** One day in milliseconds (retention settings are in days). */
+const DAY_MS = 86_400_000
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] }
 
@@ -999,14 +1003,18 @@ export class WebhookService {
   }
 
   /**
-   * Delete finished deliveries older than `retentionDays` in the current tenant (`webhooks:prune`).
+   * In the current tenant (`webhooks:prune`): delete finished deliveries older than
+   * `retentionDays`, and null the payload of finished deliveries older than
+   * `payloadRetentionDays` (they stay in the log, without the body, and can't be retried).
    *
    * @example
-   * await service.prune() // 120
+   * await service.prune() // { deliveries: 120, payloads: 840 }
    */
-  async prune(): Promise<number> {
+  async prune(): Promise<PruneResult> {
     this.#ready()
-    return this.#o.store.prune(this.#o.now() - this.#o.settings.retentionDays * 86_400_000)
+    const now = this.#o.now()
+    const { retentionDays, payloadRetentionDays } = this.#o.settings
+    return this.#o.store.prune(now - retentionDays * DAY_MS, now - payloadRetentionDays * DAY_MS)
   }
 
   // ---- managing ---------------------------------------------------------------------------

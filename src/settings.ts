@@ -93,6 +93,17 @@ export interface WebhooksSettings {
   readonly events: Readonly<Record<string, EventSettings>>
   readonly path: string
   readonly routes: boolean
+  /**
+   * Where the admin screens live in the UI (default {@link DEFAULT_UI_PATH}): the endpoints at
+   * `uiPath`, the delivery log at `uiPath/deliveries`. Configurable because RFC-0016 §3.4 stops
+   * the boot when a screen path meets a resource's UI path (an app with a `webhooks` resource).
+   */
+  readonly uiPath: string
+  /** The permissions the screens need (RFC-0016: a tenant screen needs one). */
+  readonly permissions: {
+    /** Default {@link DEFAULT_VIEW_PERMISSION}. */
+    readonly view: Permission
+  }
   readonly delivery: {
     readonly timeoutMs: number
     readonly maxAttempts: number
@@ -140,7 +151,14 @@ export interface WebhooksSettings {
     readonly appHost: string | undefined
   }
   readonly secrets: { readonly overlapHours: number }
+  /** Days a finished delivery (and its attempts) is kept (default 30, 1 to 3,650). */
   readonly retentionDays: number
+  /**
+   * Days a finished delivery keeps its payload, before `webhooks:prune` nulls it (default 7, 1 to
+   * `retentionDays`): the signed body may hold customer data, the log row is still useful without
+   * it. A delivery without its payload can't be retried.
+   */
+  readonly payloadRetentionDays: number
   readonly incoming: Readonly<Record<string, IncomingSettings>>
 }
 
@@ -148,10 +166,13 @@ const KNOWN_KEYS = [
   'events',
   'path',
   'routes',
+  'uiPath',
+  'permissions',
   'delivery',
   'endpoints',
   'secrets',
   'retentionDays',
+  'payloadRetentionDays',
   'incoming',
 ] as const
 const EVENT_KEYS = ['description', 'fields', 'listen', 'permission', 'tenant'] as const
@@ -187,6 +208,15 @@ export const DEFAULT_QUEUE = 'webhooks'
 /** The default per-tenant cap on attempts in flight with tenancy (`delivery.maxInFlightPerTenant`). */
 export const DEFAULT_MAX_IN_FLIGHT = 10
 
+/** The default `uiPath`: where the admin screens live in the UI. */
+export const DEFAULT_UI_PATH = '/webhooks'
+
+/** The default `permissions.view`: the permission the admin screens need. */
+export const DEFAULT_VIEW_PERMISSION = 'webhooks.view'
+
+/** The default `payloadRetentionDays`. */
+export const DEFAULT_PAYLOAD_RETENTION_DAYS = 7
+
 /** The default `delivery.maxResponseBytes` (1 MiB). */
 export const DEFAULT_MAX_RESPONSE_BYTES = 1_048_576
 
@@ -218,11 +248,19 @@ export function resolveSettings(input: unknown, context: SettingsContext = {}): 
   const delivery = section(raw['delivery'], 'delivery', DELIVERY_KEYS)
   const endpoints = section(raw['endpoints'], 'endpoints', ENDPOINT_KEYS)
   const secrets = section(raw['secrets'], 'secrets', ['overlapHours'] as const)
+  const permissions = section(raw['permissions'], 'permissions', ['view'] as const)
   const allowHttp = bool(endpoints['allowHttp'], 'endpoints.allowHttp', false)
+  const retentionDays = int(raw['retentionDays'], 'retentionDays', 1, 3650, 30)
   return Object.freeze({
     events: events(raw['events']),
     path: path(raw['path']),
     routes: bool(raw['routes'], 'routes', true),
+    uiPath: uiPath(raw['uiPath']),
+    permissions: Object.freeze({
+      view:
+        permission(permissions['view'], 'permissions.view') ??
+        (DEFAULT_VIEW_PERMISSION as Permission),
+    }),
     delivery: Object.freeze({
       timeoutMs: int(delivery['timeoutMs'], 'delivery.timeoutMs', 1000, 60_000, 15_000),
       maxAttempts: int(delivery['maxAttempts'], 'delivery.maxAttempts', 1, 50, 10),
@@ -279,7 +317,14 @@ export function resolveSettings(input: unknown, context: SettingsContext = {}): 
     secrets: Object.freeze({
       overlapHours: int(secrets['overlapHours'], 'secrets.overlapHours', 0, 168, 24),
     }),
-    retentionDays: int(raw['retentionDays'], 'retentionDays', 1, 3650, 30),
+    retentionDays,
+    payloadRetentionDays: int(
+      raw['payloadRetentionDays'],
+      'payloadRetentionDays',
+      1,
+      retentionDays,
+      Math.min(DEFAULT_PAYLOAD_RETENTION_DAYS, retentionDays),
+    ),
     incoming: incoming(raw['incoming']),
   })
 }
@@ -461,6 +506,16 @@ function path(raw: unknown): string {
     throw configError(
       'path',
       `a path whose last segment starts with _ (such as ${DEFAULT_PATH}), so it never shadows a resource route`,
+    )
+  return raw
+}
+
+function uiPath(raw: unknown): string {
+  if (raw === undefined) return DEFAULT_UI_PATH
+  if (typeof raw !== 'string' || !/^(?:\/[a-z0-9][a-z0-9_-]{0,49}){1,4}$/.test(raw))
+    throw configError(
+      'uiPath',
+      `a UI path such as ${DEFAULT_UI_PATH} (1 to 4 lowercase segments of letters, digits, _ and -)`,
     )
   return raw
 }

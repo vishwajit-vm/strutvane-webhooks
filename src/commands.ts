@@ -120,7 +120,7 @@ export function webhookCommands(options: CommandOptions): readonly AnyCommand[] 
       name: 'webhooks:prune',
       description: 'Delete old webhook deliveries and expired receipts',
       details:
-        'Deletes expired replay receipts of incoming webhooks, then finished deliveries (and their attempts) older than retentionDays in config/webhooks.ts, tenant by tenant. A failure stops the run and prints the last finished tenant: run again with --resume-after=<that tenant>. Scheduled daily.',
+        'Deletes expired replay receipts of incoming webhooks, then finished deliveries (and their attempts) older than retentionDays in config/webhooks.ts and the payloads of those older than payloadRetentionDays, tenant by tenant. A failure stops the run and prints the last finished tenant: run again with --resume-after=<that tenant>. Scheduled daily.',
       flags: MAINTENANCE_FLAGS,
       examples: [
         'node strut webhooks:prune',
@@ -132,19 +132,22 @@ export function webhookCommands(options: CommandOptions): readonly AnyCommand[] 
         const store = receipts()
         const expired = store === undefined ? 0 : await run(() => store.prune(now()))
         let deliveries = 0
+        let payloads = 0
         await maintenanceRun(
           ctx.flags.tenant,
           ctx.flags['resume-after'],
           options,
           ctx.out,
           async () => {
-            deliveries += await service().prune()
+            const pruned = await service().prune()
+            deliveries += pruned.deliveries
+            payloads += pruned.payloads
           },
         )
         ctx.out.success(
-          `Deleted ${deliveries} old delivery(ies) and ${expired} expired receipt(s).`,
+          `Deleted ${deliveries} old delivery(ies), dropped ${payloads} old payload(s) and deleted ${expired} expired receipt(s).`,
         )
-        return { data: { deliveries, receipts: expired } }
+        return { data: { deliveries, payloads, receipts: expired } }
       },
     }),
     defineCommand({

@@ -445,3 +445,35 @@ export async function endpoint(
   )
   return { id: created.endpoint.id, secret: created.secret }
 }
+
+/** A UUID no row has (the shape of a public id, for "missing" and "another team's" cases). */
+export const MISSING_ID = '0193b2a4-c0de-7000-8000-00000000ffff'
+
+/**
+ * The public ids (uuid column) of a table's rows, oldest first: the ids the admin API takes in
+ * URLs, filters and cursors.
+ *
+ * @example
+ * const [first] = await publicIds(fx, 'webhook_endpoints')
+ */
+export async function publicIds(
+  fx: WebhooksApp,
+  table: 'webhook_endpoints' | 'webhook_deliveries',
+  tenant?: string,
+): Promise<string[]> {
+  const rows = await fx.rows(table, tenant)
+  return rows.sort((a, b) => Number(a['id']) - Number(b['id'])).map((row) => String(row['uuid']))
+}
+
+/** The public id of the row with internal id `id` (1-based insertion order in a fresh app). */
+export async function publicIdOf(
+  fx: WebhooksApp,
+  table: 'webhook_endpoints' | 'webhook_deliveries',
+  id: number,
+  tenant?: string,
+): Promise<string> {
+  const rows = await fx.rows(table, tenant)
+  const row = rows.find((candidate) => Number(candidate['id']) === id)
+  if (row === undefined) throw new Error(`no ${table} row ${id}`)
+  return String(row['uuid'])
+}

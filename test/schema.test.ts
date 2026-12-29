@@ -2,7 +2,7 @@
  * The migration's shape and the unique indexes races are settled on (RFC-0035 §4, §6.7), on
  * SQLite and on PGlite, read back from the engine itself:
  *
- * - `slot`, `uuid` and `series_start` are NOT NULL; `next_due_at` is nullable;
+ * - `slot`, both `uuid`s and `series_start` are NOT NULL; `next_due_at` and `payload` are nullable;
  * - the indexes §4 names exist (tenant first), next to the earlier ones;
  * - every unique index has its fixed name, so a race is recognised by code **and** index;
  * - a duplicate on another index (or another error) is never taken for the race being settled,
@@ -14,6 +14,7 @@ import { isUniqueViolationOn } from '../src/errors.ts'
 import {
   ATTEMPT_NUMBER_INDEX,
   DELIVERY_MESSAGE_INDEX,
+  DELIVERY_UUID_INDEX,
   ENDPOINT_SLOT_INDEX,
   ENDPOINT_UUID_INDEX,
   RECEIPT_INDEX,
@@ -133,6 +134,11 @@ describe.each(ENGINES)('migration shape on $engine', { timeout: 120_000 }, ({ en
     expect(named(deliveryIndexes, DELIVERY_MESSAGE_INDEX.name)).toMatchObject({
       unique: true,
       columns: ['tenant_id', 'endpoint_id', 'message_id'],
+    })
+    // The delivery's public id (RFC-0035 §4, §8).
+    expect(named(deliveryIndexes, DELIVERY_UUID_INDEX.name)).toMatchObject({
+      unique: true,
+      columns: ['tenant_id', 'uuid'],
     })
     // The in-flight count and the per-endpoint log (§4), next to the earlier indexes.
     expect(columnLists(deliveryIndexes)).toEqual(

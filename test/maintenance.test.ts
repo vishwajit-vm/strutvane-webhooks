@@ -173,7 +173,7 @@ describe('webhooks:retry and the due mark', () => {
     // A has an old, unmarked pending delivery (written outside the package): not visited.
     await exec(
       fx,
-      sql`INSERT INTO webhook_deliveries (tenant_id, endpoint_id, event, message_id, payload, status, attempts, series_start, next_attempt_at, queued_at) VALUES (${TENANT_A}, ${1}, ${'invoice.paid'}, ${'msg_0000000000000000000000000000000a'}, ${'{}'}, ${'pending'}, ${0}, ${0}, ${0}, ${0})`,
+      sql`INSERT INTO webhook_deliveries (tenant_id, uuid, endpoint_id, event, message_id, payload, status, attempts, series_start, next_attempt_at, queued_at) VALUES (${TENANT_A}, ${'0193b2a4-c0de-7000-8000-0000000000d1'}, ${1}, ${'invoice.paid'}, ${'msg_0000000000000000000000000000000a'}, ${'{}'}, ${'pending'}, ${0}, ${0}, ${0}, ${0})`,
       TENANT_A,
     )
     fx.clock.advance(HOUR)
@@ -260,10 +260,7 @@ describe('webhooks:reseal edge cases', () => {
     const a = await endpoint(fx)
     const b = await endpoint(fx)
     await fx.inApp(() => fx.service().rotateSecret(a.id))
-    await exec(
-      fx,
-      sql`UPDATE webhook_endpoints SET secret = ${'tampered'} WHERE id = ${Number(b.id)}`,
-    )
+    await exec(fx, sql`UPDATE webhook_endpoints SET secret = ${'tampered'} WHERE uuid = ${b.id}`)
     fx.clock.advance(HOUR + 1)
     const { lines, out } = recordingOut()
     expect((await command(fx, 'webhooks:reseal').run({ flags: {}, out })).data).toEqual({

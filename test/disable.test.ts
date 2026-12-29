@@ -18,6 +18,7 @@ import {
   endpoint,
   HOUR,
   MINUTE,
+  publicIdOf,
   type WebhooksApp,
   webhooksApp,
 } from './helpers/app.ts'
@@ -129,9 +130,13 @@ describe('manual retry', () => {
     let [delivery] = await fx.rows('webhook_deliveries')
     expect(delivery).toMatchObject({ status: 'failed', attempts: 2, series_start: 0 })
     // The retry (inline on the sync connection): attempt 3 is the new series' first.
-    const retried = await fx.json('POST', '/api/_webhooks/deliveries/1/retry', {
-      actor: actor('1', ADMIN),
-    })
+    const retried = await fx.json(
+      'POST',
+      `/api/_webhooks/deliveries/${await publicIdOf(fx, 'webhook_deliveries', 1)}/retry`,
+      {
+        actor: actor('1', ADMIN),
+      },
+    )
     expect(retried.status).toBe(202)
     ;[delivery] = await fx.rows('webhook_deliveries')
     expect(delivery).toMatchObject({ status: 'pending', attempts: 3, series_start: 2 })

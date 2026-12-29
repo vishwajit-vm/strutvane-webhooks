@@ -13,7 +13,7 @@ import type { Actor, Decision, PermissionProvider } from '@strutvane/framework/c
 import { PermissionProviderToken } from '@strutvane/framework/core'
 import { describe, expect, it } from 'vitest'
 import { resolveSettings } from '../src/settings.ts'
-import { ADMIN, actor, HOOK_URL, type WebhooksApp, webhooksApp } from './helpers/app.ts'
+import { ADMIN, actor, HOOK_URL, publicIdOf, type WebhooksApp, webhooksApp } from './helpers/app.ts'
 
 const BASE = '/api/_webhooks'
 const admin = actor('1', ADMIN)
@@ -99,25 +99,37 @@ describe('per-event permissions', () => {
       body: { url: HOOK_URL, events: ['invoice.exported'] },
     })
     // Kept events are not asked again: a member without the permission may still edit the rest.
-    const kept = await fx.json('PATCH', `${BASE}/endpoints/1`, {
-      actor: admin,
-      body: { events: ['invoice.exported', 'invoice.paid'], description: 'Edited' },
-    })
+    const kept = await fx.json(
+      'PATCH',
+      `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}`,
+      {
+        actor: admin,
+        body: { events: ['invoice.exported', 'invoice.paid'], description: 'Edited' },
+      },
+    )
     expect(kept.status).toBe(200)
     // Adding a permissioned event the actor may not subscribe to is refused.
-    await fx.json('PATCH', `${BASE}/endpoints/1`, {
+    await fx.json('PATCH', `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}`, {
       actor: exporter,
       body: { events: ['invoice.paid'] },
     })
-    const added = await fx.json('PATCH', `${BASE}/endpoints/1`, {
-      actor: admin,
-      body: { events: ['invoice.paid', 'invoice.exported'] },
-    })
+    const added = await fx.json(
+      'PATCH',
+      `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}`,
+      {
+        actor: admin,
+        body: { events: ['invoice.paid', 'invoice.exported'] },
+      },
+    )
     expect(added.status).toBe(422)
     expect(added.body['issues']).toEqual([
       expect.objectContaining({ path: ['events', 1], code: 'event_not_permitted' }),
     ])
-    const shown = await fx.json('GET', `${BASE}/endpoints/1`, { actor: admin })
+    const shown = await fx.json(
+      'GET',
+      `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}`,
+      { actor: admin },
+    )
     expect((shown.body['data'] as { events: string[] }).events).toEqual(['invoice.paid'])
   })
 

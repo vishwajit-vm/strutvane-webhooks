@@ -275,7 +275,7 @@ describe('URL rules when an endpoint is saved', () => {
 
   it('refuses single-label hosts, with or without a trailing dot', () => {
     for (const url of ['https://intranet/in', 'https://intranet./in', 'https://Billing./in'])
-      expect(codes(urlIssues(url, settings.endpoints)), url).toEqual(['internal_host'])
+      expect(codes(urlIssues(url, settings.endpoints)), url).toEqual(['url_host_not_allowed'])
     expect(urlIssues('https://hooks.example.com./in', settings.endpoints)).toEqual([])
   })
 

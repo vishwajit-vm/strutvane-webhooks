@@ -8,9 +8,11 @@ import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import {
   errorFields,
+  ISSUE_MESSAGES,
   issue,
   isTenantRequired,
   isUniqueViolation,
+  PROBLEMS,
   WebhooksError,
 } from '../src/errors.ts'
 import { checkCreate, checkUpdate, MAX_SUBSCRIPTIONS } from '../src/input.ts'
@@ -21,6 +23,7 @@ import {
   isTenantId,
   MESSAGE_ID,
   messageIdFor,
+  publicId,
 } from '../src/names.ts'
 import { buildBody, dataFor, isModelPayload } from '../src/payload.ts'
 import {
@@ -265,24 +268,24 @@ describe('endpoint URL rules', () => {
 
   it('refuses the usual ways to point at this machine or the internal network', () => {
     const refused: [string, string][] = [
-      ['http://hooks.example.com/in', 'insecure_url'],
-      ['ftp://hooks.example.com/in', 'invalid_url'],
+      ['http://hooks.example.com/in', 'url_scheme_not_allowed'],
+      ['ftp://hooks.example.com/in', 'url_scheme_not_allowed'],
       ['https://user:pass@hooks.example.com/in', 'url_credentials'], // trufflehog:ignore
       ['https://hooks.example.com/in#frag', 'url_fragment'],
-      ['https://127.0.0.1/in', 'ip_literal'],
-      ['https://2130706433/in', 'ip_literal'],
-      ['https://0x7f.1/in', 'ip_literal'],
-      ['https://0177.0.0.1/in', 'ip_literal'],
-      ['https://169.254.169.254/latest/meta-data', 'ip_literal'],
-      ['https://[::1]/in', 'ip_literal'],
-      ['https://[::ffff:127.0.0.1]/in', 'ip_literal'],
-      ['https://localhost/in', 'internal_host'],
-      ['https://LOCALHOST./in', 'internal_host'],
-      ['https://api.localhost/in', 'internal_host'],
-      ['https://printer.local/in', 'internal_host'],
-      ['https://metadata.google.internal/in', 'internal_host'],
-      ['https://intranet/in', 'internal_host'],
-      ['https://router.home.arpa/in', 'internal_host'],
+      ['https://127.0.0.1/in', 'url_host_not_allowed'],
+      ['https://2130706433/in', 'url_host_not_allowed'],
+      ['https://0x7f.1/in', 'url_host_not_allowed'],
+      ['https://0177.0.0.1/in', 'url_host_not_allowed'],
+      ['https://169.254.169.254/latest/meta-data', 'url_host_not_allowed'],
+      ['https://[::1]/in', 'url_host_not_allowed'],
+      ['https://[::ffff:127.0.0.1]/in', 'url_host_not_allowed'],
+      ['https://localhost/in', 'url_host_not_allowed'],
+      ['https://LOCALHOST./in', 'url_host_not_allowed'],
+      ['https://api.localhost/in', 'url_host_not_allowed'],
+      ['https://printer.local/in', 'url_host_not_allowed'],
+      ['https://metadata.google.internal/in', 'url_host_not_allowed'],
+      ['https://intranet/in', 'url_host_not_allowed'],
+      ['https://router.home.arpa/in', 'url_host_not_allowed'],
     ]
     for (const [url, code] of refused) expect(codes(urlIssues(url, RULES)), url).toContain(code)
   })
@@ -421,11 +424,11 @@ describe('input', () => {
       expect(codes(issues)).toEqual(
         expect.arrayContaining([
           'unknown_key',
-          'insecure_url',
-          'internal_host',
+          'url_scheme_not_allowed',
+          'url_host_not_allowed',
           'invalid_characters',
           'duplicate',
-          'unknown_event',
+          'event_not_listed',
           'invalid_type',
         ]),
       )
@@ -447,10 +450,10 @@ describe('input', () => {
     expect(fails({ events: 'invoice.paid' })).toEqual(['invalid_type'])
     expect(
       fails({ events: Array.from({ length: MAX_SUBSCRIPTIONS + 1 }, () => 'invoice.paid') }),
-    ).toEqual(['too_many'])
+    ).toEqual(['too_many_events'])
     expect(fails({ events: ['invoice.paid'], description: 7 })).toEqual(['invalid_type'])
     expect(fails({ events: ['invoice.paid'], description: 'x'.repeat(300) })).toEqual(['too_long'])
-    expect(fails({ events: ['webhook.ping'] })).toEqual(['unknown_event'])
+    expect(fails({ events: ['webhook.ping'] })).toEqual(['event_not_listed'])
   })
 
   it('validates updates', () => {
@@ -606,5 +609,88 @@ describe('delivery.maxInFlightPerTenant', () => {
       expect(() => resolveSettings({ delivery: { maxInFlightPerTenant: bad } })).toThrow(
         expect.objectContaining({ code: 'webhooks_invalid_config' }),
       )
+  })
+})
+
+describe('the problem and issue catalogs (RFC-0035 §8)', () => {
+  it('answers each problem code with its documented status', () => {
+    expect(
+      Object.fromEntries(Object.entries(PROBLEMS).map(([code, p]) => [code, p.status])),
+    ).toEqual({
+      webhooks_invalid_config: 500,
+      webhooks_not_installed: 500,
+      webhooks_invalid_query: 400,
+      webhooks_validation_failed: 422,
+      webhooks_unauthenticated: 401,
+      webhooks_forbidden: 403,
+      webhooks_tenant_required: 403,
+      webhooks_not_found: 404,
+      webhooks_conflict: 409,
+      webhooks_limit_reached: 409,
+      webhooks_rate_limited: 429,
+      webhooks_unknown_event: 500,
+      webhooks_payload_too_large: 413,
+      webhooks_signature_invalid: 401,
+      webhooks_replayed: 409,
+      webhooks_invalid_payload: 400,
+      webhooks_unavailable: 503,
+      webhooks_runs_failed: 500,
+    })
+    for (const [code, known] of Object.entries(PROBLEMS)) {
+      expect(code).toMatch(/^webhooks_[a-z_]+$/)
+      expect(new WebhooksError(code as keyof typeof PROBLEMS).status).toBe(known.status)
+    }
+  })
+
+  it('has the documented issue codes, and none of the earlier names', () => {
+    for (const code of [
+      'unknown_key',
+      'event_not_listed',
+      'event_not_permitted',
+      'url_scheme_not_allowed',
+      'url_host_not_allowed',
+      'url_port_not_allowed',
+      'too_many_events',
+      'too_long',
+    ])
+      expect(ISSUE_MESSAGES[code], code).toBeTypeOf('string')
+    for (const old of ['insecure_url', 'internal_host', 'ip_literal', 'unknown_event', 'too_many'])
+      expect(ISSUE_MESSAGES[old], old).toBeUndefined()
+  })
+
+  it('tells why a host is refused in params.reason, without echoing it', () => {
+    const rules = RULES
+    const reasons = (url: string) =>
+      urlIssues(url, { ...rules, appHost: 'app.example.com' }).map((i) => [
+        i.code,
+        i.params?.['reason'],
+      ])
+    expect(reasons('https://10.0.0.1/in')).toEqual([['url_host_not_allowed', 'ip_literal']])
+    expect(reasons('https://printer.local/in')).toEqual([['url_host_not_allowed', 'internal_name']])
+    expect(reasons('https://app.example.com/in')).toEqual([
+      ['url_host_not_allowed', 'refused_address'],
+    ])
+    const literals = { ...rules, allowIpLiterals: true }
+    expect(urlIssues('https://168.63.129.16/x', literals).map((i) => i.params?.['reason'])).toEqual(
+      ['refused_address'],
+    )
+    expect(JSON.stringify(urlIssues('https://printer.local/in', rules))).not.toContain('printer')
+  })
+})
+
+describe('public ids', () => {
+  it('accepts only UUIDs, lower-cased', () => {
+    expect(publicId('0193B2A4-C0DE-7000-8000-00000000000A')).toBe(
+      '0193b2a4-c0de-7000-8000-00000000000a',
+    )
+    for (const bad of [
+      '1',
+      '',
+      ' 0193b2a4-c0de-7000-8000-00000000000a',
+      '0193b2a4c0de70008000000000000000',
+      7,
+      null,
+    ])
+      expect(publicId(bad), String(bad)).toBeUndefined()
   })
 })

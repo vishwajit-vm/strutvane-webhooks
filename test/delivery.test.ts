@@ -241,10 +241,10 @@ describe('retries', () => {
     const [row] = await deliveries(fx)
     expect(row?.['status']).toBe('failed')
     fx.http.fake({ '*': { status: 200 } })
-    const retried = await fx.inApp(() => fx.service().retryDelivery(String(row?.['id'])))
+    const retried = await fx.inApp(() => fx.service().retryDelivery(String(row?.['uuid'])))
     expect(retried).toMatchObject({ status: 'succeeded', attempts: 2 })
     await expect(
-      fx.inApp(() => fx.service().retryDelivery(String(row?.['id']))),
+      fx.inApp(() => fx.service().retryDelivery(String(row?.['uuid']))),
     ).rejects.toMatchObject({ code: 'webhooks_conflict' })
   })
 })
@@ -307,7 +307,7 @@ describe('disabling', () => {
         fx.connection.run(
           unsafeRaw(
             'test',
-            sql`UPDATE webhook_endpoints SET disabled_reason = ${'manual'} WHERE id = ${Number(id)}`,
+            sql`UPDATE webhook_endpoints SET disabled_reason = ${'manual'} WHERE uuid = ${id}`,
           ),
         ),
       )
@@ -331,7 +331,7 @@ describe('disabling', () => {
           fx.connection.run(
             unsafeRaw(
               'test',
-              sql`UPDATE webhook_endpoints SET secret = ${'tampered'} WHERE id = ${Number(id)}`,
+              sql`UPDATE webhook_endpoints SET secret = ${'tampered'} WHERE uuid = ${id}`,
             ),
           ),
         ),

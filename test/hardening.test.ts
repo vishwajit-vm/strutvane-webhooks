@@ -22,6 +22,7 @@ import {
   type EngineName,
   endpoint,
   HOOK_URL,
+  publicIdOf,
   TENANT_A,
   type WebhooksApp,
   webhooksApp,
@@ -73,10 +74,14 @@ describe('policy draft rules on update', () => {
   it('refuses a PATCH to a URL the create rule refuses, and leaves the endpoint as it was', async () => {
     const fx = await webhooksApp()
     await created(fx)
-    const response = await fx.json('PATCH', `${BASE}/endpoints/1`, {
-      actor: admin,
-      body: { url: 'https://denied.example.com/in' },
-    })
+    const response = await fx.json(
+      'PATCH',
+      `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}`,
+      {
+        actor: admin,
+        body: { url: 'https://denied.example.com/in' },
+      },
+    )
     expect(response.status).toBe(403)
     expect((await fx.rows('webhook_endpoints'))[0]?.['url']).toBe(HOOK_URL)
   })
@@ -84,26 +89,38 @@ describe('policy draft rules on update', () => {
   it('refuses a PATCH to events the create rule keeps for other roles', async () => {
     const fx = await webhooksApp()
     await created(fx)
-    const refused = await fx.json('PATCH', `${BASE}/endpoints/1`, {
-      actor: admin,
-      body: { events: ['invoice.paid', 'audit.logged'] },
-    })
+    const refused = await fx.json(
+      'PATCH',
+      `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}`,
+      {
+        actor: admin,
+        body: { events: ['invoice.paid', 'audit.logged'] },
+      },
+    )
     expect(refused.status).toBe(403)
     const owner = actor('9', [...ADMIN, 'webhook-owner'])
-    const allowed = await fx.json('PATCH', `${BASE}/endpoints/1`, {
-      actor: owner,
-      body: { events: ['invoice.paid', 'audit.logged'] },
-    })
+    const allowed = await fx.json(
+      'PATCH',
+      `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}`,
+      {
+        actor: owner,
+        body: { events: ['invoice.paid', 'audit.logged'] },
+      },
+    )
     expect(allowed.status).toBe(200)
   })
 
   it('does not ask the create rule for changes that keep the URL and events', async () => {
     const fx = await webhooksApp()
     await created(fx)
-    const response = await fx.json('PATCH', `${BASE}/endpoints/1`, {
-      actor: admin,
-      body: { description: 'Renamed', enabled: false },
-    })
+    const response = await fx.json(
+      'PATCH',
+      `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}`,
+      {
+        actor: admin,
+        body: { description: 'Renamed', enabled: false },
+      },
+    )
     expect(response.status).toBe(200)
   })
 })
@@ -182,14 +199,42 @@ describe('ping rate limit', () => {
     const fx = await webhooksApp()
     await endpoint(fx, { url: 'https://a.example.com/in' })
     await endpoint(fx, { url: 'https://b.example.com/in' })
-    expect((await fx.json('POST', `${BASE}/endpoints/1/ping`, { actor: admin })).status).toBe(202)
-    const again = await fx.json('POST', `${BASE}/endpoints/1/ping`, { actor: admin })
+    expect(
+      (
+        await fx.json(
+          'POST',
+          `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}/ping`,
+          { actor: admin },
+        )
+      ).status,
+    ).toBe(202)
+    const again = await fx.json(
+      'POST',
+      `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}/ping`,
+      { actor: admin },
+    )
     expect(again.status).toBe(429)
     expect(again.body['code']).toBe('webhooks_rate_limited')
     // Per endpoint, not per team.
-    expect((await fx.json('POST', `${BASE}/endpoints/2/ping`, { actor: admin })).status).toBe(202)
+    expect(
+      (
+        await fx.json(
+          'POST',
+          `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 2)}/ping`,
+          { actor: admin },
+        )
+      ).status,
+    ).toBe(202)
     fx.clock.advance(61_000)
-    expect((await fx.json('POST', `${BASE}/endpoints/1/ping`, { actor: admin })).status).toBe(202)
+    expect(
+      (
+        await fx.json(
+          'POST',
+          `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}/ping`,
+          { actor: admin },
+        )
+      ).status,
+    ).toBe(202)
     expect(fx.http.recorded()).toHaveLength(3)
   })
 })

@@ -19,6 +19,7 @@ import {
   actor,
   endpoint,
   HOOK_URL,
+  publicIdOf,
   TENANT_A,
   type WebhooksApp,
   webhooksApp,
@@ -60,7 +61,7 @@ describe('secret purpose', () => {
         fx.connection.run(
           unsafeRaw(
             'test',
-            sql`UPDATE webhook_endpoints SET secret = ${String(first?.['secret'])} WHERE id = ${Number(second.id)}`,
+            sql`UPDATE webhook_endpoints SET secret = ${String(first?.['secret'])} WHERE uuid = ${second.id}`,
           ),
         ),
       ),
@@ -93,7 +94,11 @@ describe('rotate over HTTP', () => {
     })
     const first = String(created.body['secret'])
     // No body at all: the overlap is kept.
-    const kept = await fx.json('POST', `${BASE}/endpoints/1/rotate`, { actor: admin })
+    const kept = await fx.json(
+      'POST',
+      `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}/rotate`,
+      { actor: admin },
+    )
     expect(kept.status).toBe(200)
     expect((kept.body['data'] as Record<string, unknown>)['previousSecretUntil']).not.toBeNull()
     const second = String(kept.body['secret'])
@@ -101,10 +106,14 @@ describe('rotate over HTTP', () => {
     await fx.inApp(() => fx.service().send('invoice.paid', { id: 1 }))
     expect(signedWith(fx, first)).toBe(true)
     // A leaked secret: revoked at once, the previous one is gone too.
-    const revoked = await fx.json('POST', `${BASE}/endpoints/1/rotate`, {
-      actor: admin,
-      body: { keepPrevious: false },
-    })
+    const revoked = await fx.json(
+      'POST',
+      `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}/rotate`,
+      {
+        actor: admin,
+        body: { keepPrevious: false },
+      },
+    )
     expect(revoked.status).toBe(200)
     expect(revoked.headers.get('cache-control')).toBe('no-store')
     expect((revoked.body['data'] as Record<string, unknown>)['previousSecretUntil']).toBeNull()
@@ -114,10 +123,14 @@ describe('rotate over HTTP', () => {
     expect(signedWith(fx, third)).toBe(true)
     expect(signedWith(fx, second)).toBe(false)
     // An explicit true is the default.
-    const explicit = await fx.json('POST', `${BASE}/endpoints/1/rotate`, {
-      actor: admin,
-      body: { keepPrevious: true },
-    })
+    const explicit = await fx.json(
+      'POST',
+      `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}/rotate`,
+      {
+        actor: admin,
+        body: { keepPrevious: true },
+      },
+    )
     expect((explicit.body['data'] as Record<string, unknown>)['previousSecretUntil']).not.toBeNull()
   })
 
@@ -127,30 +140,48 @@ describe('rotate over HTTP', () => {
       actor: admin,
       body: { url: HOOK_URL, events: ['invoice.paid'] },
     })
-    const unknown = await fx.json('POST', `${BASE}/endpoints/1/rotate`, {
-      actor: admin,
-      body: { keepPrevious: false, secret: 'whsec_mine' },
-    })
+    const unknown = await fx.json(
+      'POST',
+      `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}/rotate`,
+      {
+        actor: admin,
+        body: { keepPrevious: false, secret: 'whsec_mine' },
+      },
+    )
     expect(unknown.status).toBe(422)
     expect(unknown.body['issues']).toEqual([
       expect.objectContaining({ path: ['secret'], code: 'unknown_key' }),
     ])
-    const wrongType = await fx.json('POST', `${BASE}/endpoints/1/rotate`, {
-      actor: admin,
-      body: { keepPrevious: 'no' },
-    })
+    const wrongType = await fx.json(
+      'POST',
+      `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}/rotate`,
+      {
+        actor: admin,
+        body: { keepPrevious: 'no' },
+      },
+    )
     expect(wrongType.status).toBe(422)
     expect(wrongType.body['issues']).toEqual([
       expect.objectContaining({ path: ['keepPrevious'], code: 'invalid_type' }),
     ])
     expect(
-      (await fx.json('POST', `${BASE}/endpoints/1/rotate`, { actor: admin, body: [] })).status,
+      (
+        await fx.json(
+          'POST',
+          `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}/rotate`,
+          { actor: admin, body: [] },
+        )
+      ).status,
     ).toBe(422)
-    const text = await fx.call('POST', `${BASE}/endpoints/1/rotate`, {
-      actor: admin,
-      raw: 'keepPrevious=false',
-      headers: { 'content-type': 'text/plain' },
-    })
+    const text = await fx.call(
+      'POST',
+      `${BASE}/endpoints/${await publicIdOf(fx, 'webhook_endpoints', 1)}/rotate`,
+      {
+        actor: admin,
+        raw: 'keepPrevious=false',
+        headers: { 'content-type': 'text/plain' },
+      },
+    )
     expect(text.status).toBe(415)
     // Nothing was rotated by the refused requests.
     expect((await fx.rows('webhook_endpoints'))[0]?.['previous_secret']).toBeNull()

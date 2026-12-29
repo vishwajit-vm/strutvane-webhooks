@@ -14,6 +14,7 @@ import {
   type EngineName,
   endpoint,
   HOUR,
+  publicIds,
   TENANT_A,
   TENANT_B,
   type WebhooksApp,
@@ -79,6 +80,7 @@ describe.each<{ engine: EngineName; runtimeRole: boolean }>([
     const fx = await make()
     const { b } = await twoTeams(fx)
     await fx.inApp(() => fx.service().ping(b.id), TENANT_B)
+    const [bDelivery] = await publicIds(fx, 'webhook_deliveries', TENANT_B)
     const listed = await fx.json('GET', `${BASE}/endpoints`, { actor: adminA })
     expect((listed.body['data'] as { url: string }[]).map((e) => e.url)).toEqual([
       'https://a.example.com/in',
@@ -89,8 +91,8 @@ describe.each<{ engine: EngineName; runtimeRole: boolean }>([
       ['DELETE', `/endpoints/${b.id}`],
       ['POST', `/endpoints/${b.id}/rotate`],
       ['POST', `/endpoints/${b.id}/ping`],
-      ['GET', '/deliveries/1'],
-      ['POST', '/deliveries/1/retry'],
+      ['GET', `/deliveries/${bDelivery}`],
+      ['POST', `/deliveries/${bDelivery}/retry`],
     ] as const) {
       const response = await fx.json(method, `${BASE}${path}`, {
         actor: adminA,

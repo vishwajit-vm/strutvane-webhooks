@@ -3,12 +3,13 @@
  * writes, tenancy detection, idempotence, a clean uninstall, and that the written files work (the
  * migration replays, the config resolves, the policy denies).
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { replayInSandbox } from '@strutvane/framework/database'
 import { checkIdempotent, runInstaller } from '@strutvane/framework/devkit'
 import { describe, expect, it } from 'vitest'
+import { findTableClashes, webhookTablesIn } from '../src/install/clash.ts'
 import {
   CONFIG_PATH,
   CONFIG_SOURCE,
@@ -18,7 +19,11 @@ import {
   POLICY_PATH,
   POLICY_SOURCE,
 } from '../src/install/stubs.ts'
-import installerDefault, { installer } from '../src/installer.ts'
+import installerDefault, {
+  installer,
+  WEBHOOK_TABLES,
+  WebhooksInstallError,
+} from '../src/installer.ts'
 import { resolveSettings } from '../src/settings.ts'
 import { tempDir } from './helpers/app.ts'
 
@@ -71,6 +76,18 @@ function skeleton(tenancy?: boolean, column?: string): string {
 
 const read = (root: string, path: string): string => readFileSync(join(root, path), 'utf8')
 
+/** The installer's own error under the devkit's wrapper (`DevkitError` with the cause). */
+async function refusal(run: Promise<unknown>): Promise<WebhooksInstallError> {
+  try {
+    await run
+  } catch (error) {
+    const cause = (error as { readonly cause?: unknown }).cause
+    if (cause instanceof WebhooksInstallError) return cause
+    throw error
+  }
+  throw new Error('the install was not refused')
+}
+
 describe('installer', () => {
   it('writes config, policy and migration, and lists the provider and config', async () => {
     const root = skeleton()
@@ -116,6 +133,106 @@ describe('installer', () => {
       expect(table?.columns.find((c) => c.tenant === true)?.name).toBe('team_id')
     }
     expect(() => migrationSource(true, "x'); drop")).toThrow(/lowercase column name/)
+  })
+
+  it('lists the provider in bootstrap/providers.ts and the config in config/index.ts', async () => {
+    const root = skeleton()
+    await runInstaller(installer, { projectRoot: root })
+    const providers = read(root, join('bootstrap', 'providers.ts'))
+    expect(providers).toContain("from '@strutvane/webhooks/provider'")
+    expect(providers).toMatch(/\[AppServiceProvider, WebhooksServiceProvider\]/)
+    expect(read(root, join('config', 'index.ts'))).toContain("from './webhooks.ts'")
+  })
+
+  it('refuses, changing nothing, when the app already declares one of its tables', async () => {
+    for (const [file, source, table] of [
+      [
+        join('database', 'migrations', '2026_01_01_000000_create_hooks.ts'),
+        "schema.create('webhook_endpoints', (t) => { t.id() })",
+        'webhook_endpoints',
+      ],
+      [
+        join('app', 'models', 'nested', 'tenant.model.ts'),
+        "export class Hook extends Model('webhook_tenants', {}) {}",
+        'webhook_tenants',
+      ],
+      [
+        join('database', 'migrations', 'raw.mjs'),
+        'await db.run(`CREATE TABLE IF NOT EXISTS public."webhook_receipts" (id int)`)',
+        'webhook_receipts',
+      ],
+      [
+        join('database', 'migrations', 'rename.ts'),
+        "schema.rename('old_log', 'webhook_attempts')",
+        'webhook_attempts',
+      ],
+    ] as const) {
+      const root = skeleton()
+      mkdirSync(join(root, file, '..'), { recursive: true })
+      writeFileSync(join(root, file), source)
+      const before = read(root, join('bootstrap', 'providers.ts'))
+      const refused = await refusal(runInstaller(installer, { projectRoot: root }))
+      expect(refused.code, file).toBe('webhooks.install.table_clash')
+      expect(refused.message).toContain(`"${table}"`)
+      expect(refused.message).toContain('schema.rename')
+      expect(read(root, join('bootstrap', 'providers.ts'))).toBe(before)
+      expect(existsSync(join(root, CONFIG_PATH))).toBe(false)
+      expect(existsSync(join(root, MIGRATION_PATH))).toBe(false)
+    }
+  })
+
+  it('names every clash, ignores columns and other files, and skips its own migration', async () => {
+    const root = skeleton()
+    writeFileSync(
+      join(root, 'database', 'migrations', 'a.ts'),
+      "schema.table('webhook_deliveries')",
+    )
+    writeFileSync(join(root, 'database', 'migrations', 'b.ts'), "Model('webhook_endpoints')")
+    expect((await refusal(runInstaller(installer, { projectRoot: root }))).message).toMatch(
+      /"webhook_deliveries" \(in database\/migrations\/a\.ts\)\. Also: "webhook_endpoints" in database\/migrations\/b\.ts/,
+    )
+    const clean = skeleton()
+    writeFileSync(
+      join(clean, 'database', 'migrations', 'cols.ts'),
+      "schema.create('audits', (t) => { t.text('webhook_endpoints') })",
+    )
+    writeFileSync(
+      join(clean, 'database', 'migrations', 'notes.md'),
+      "schema.create('webhook_tenants')",
+    )
+    expect((await runInstaller(installer, { projectRoot: clean })).committed).toBe(true)
+    // Its own migration declares every table: installing again is still fine.
+    expect(await checkIdempotent(installer, { projectRoot: clean })).toEqual([])
+    expect(await findTableClashes(clean, [MIGRATION_PATH])).toEqual([])
+    expect((await findTableClashes(clean, [])).map((clash) => clash.path)).toEqual(
+      WEBHOOK_TABLES.map(() => MIGRATION_PATH),
+    )
+  })
+
+  it('fails closed when a folder it must check cannot be read', async () => {
+    const root = skeleton()
+    rmSync(join(root, 'app', 'models'), { recursive: true, force: true })
+    writeFileSync(join(root, 'app', 'models'), 'not a folder')
+    const refused = await refusal(runInstaller(installer, { projectRoot: root }))
+    expect(refused.code).toBe('webhooks.install.scan_failed')
+    expect(refused.message).toContain('app/models')
+    expect(existsSync(join(root, CONFIG_PATH))).toBe(false)
+  })
+
+  it('finds table names in source text, and only table names', () => {
+    expect(webhookTablesIn("schema.create('webhook_tenants', (t) => {})")).toEqual([
+      'webhook_tenants',
+    ])
+    expect(webhookTablesIn('CREATE TABLE [dbo].[Webhook_Endpoints] (id int)')).toEqual([
+      'webhook_endpoints',
+    ])
+    expect(webhookTablesIn("t.text('webhook_endpoints'); db.query('webhook_receipts')")).toEqual([])
+    expect(webhookTablesIn("schema.create('webhooks', () => {})")).toEqual([])
+    expect(WEBHOOK_TABLES).toHaveLength(5)
+    expect(
+      new WebhooksInstallError('webhooks.install.scan_failed', { path: 'x', code: 'EACCES' })
+        .message,
+    ).toContain('Could not read x (EACCES)')
   })
 
   it("is idempotent and keeps the app's own files", async () => {

@@ -3,7 +3,7 @@
  * rotation, replay, JSON safety, fuzzing) and `verifiedWebhook()` through a real app route with
  * the database replay store on SQLite and PGlite.
  */
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { DatabaseReceiptStore, MemoryReceiptStore } from '../src/incoming/receipts.ts'
 import { verifiedWebhook } from '../src/incoming/route.ts'
@@ -217,7 +217,7 @@ describe('verifier', () => {
   it('never accepts a random signature header (fuzzed)', async () => {
     const verifier = make()
     await fc.assert(
-      fc.asyncProperty(
+      fc.property(
         fc.string({ maxLength: 200 }),
         fc.string({ maxLength: 100 }),
         async (header, body) => {

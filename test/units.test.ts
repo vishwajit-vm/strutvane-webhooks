@@ -4,7 +4,7 @@
  * validation and the settings.
  */
 import { createHmac } from 'node:crypto'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import {
   errorFields,
@@ -130,9 +130,9 @@ describe('signatures', () => {
     expect(verifySignature([secret], 'v1,AAAA', 'msg_a', 1, 'x')).toBe(false)
   })
 
-  it('never verifies a random header, and always verifies its own signature (fuzzed)', () => {
+  it('never verifies a random header, and always verifies its own signature (fuzzed)', async () => {
     const secret = generateSecret()
-    fc.assert(
+    await fc.assert(
       fc.property(fc.string({ maxLength: 300 }), fc.string({ maxLength: 200 }), (header, body) => {
         expect(verifySignature([secret], header, 'msg_x', 5, body)).toBe(false)
         expect(verifySignature([secret], sign(secret, 'msg_x', 5, body), 'msg_x', 5, body)).toBe(

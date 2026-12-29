@@ -1,6 +1,6 @@
 # NEXT: `feat/webhooks-0.1`
 
-Branch: `feat/webhooks-0.1` (from `origin/main`, which held only README and LICENSE). RFC: hub RFC-0035 (draft hub#93, branch `rfc/webhooks`).
+Branch: `feat/webhooks-0.1` (from `origin/main`, which held only README and LICENSE). RFC: hub RFC-0035, **accepted** in hub#93 (decision #167, merge 7404ccd); §18 lists 11 package follow-ups, all done on this branch (items 1–7 below, then 8–11).
 
 ## Done
 - Scaffold: synced files copied verbatim from strutvane-tooling `origin/main` `canonical/` (library profile), package.json, changeset (minor), CLAUDE.md, RELEASE-READINESS.md.
@@ -102,9 +102,38 @@ Branch: `feat/webhooks-0.1` (from `origin/main`, which held only README and LICE
 ### How to verify (items 5–7)
 - `npx vitest run test/schema.test.ts test/maintenance.test.ts test/secrets.test.ts test/disable.test.ts test/ssrf.test.ts test/limits.test.ts test/delivery.test.ts`, then the full gate.
 
+## RFC-0035 §18 items 8–11 (on `feat/webhooks-0.1`, 2026-12-29)
+
+### Item 8: public ids, list shape, problem statuses, issue codes (§4, §8)
+- **Done:** deliveries get `uuid` (string 36, NOT NULL, UUIDv7 from `ids()`, unique per tenant as `webhook_deliveries_uuid_unique`, `DELIVERY_UUID_INDEX`). `EndpointView.id` / `DeliveryView.id` / `DeliveryView.endpointId` are the public ids; so are the ping payload's `endpointId` and the `webhooks.endpoint.disabled` event's `endpointId`. Every route `{id}`, the `endpoint` filter and the list cursors take a public id (`publicId()` in `src/names.ts`, any case, stored lower-case); a malformed one (an auto-increment id included) is `400 webhooks_invalid_query` before any lookup. A cursor is the last row's uuid, resolved to the internal id in the current tenant (`anchor()` in `src/store.ts`); a cursor whose row is gone or belongs to another team is the same 400. The service's public methods (`findEndpoint`, `updateEndpoint`, `rotateSecret`, `deleteEndpoint`, `ping`, `findDelivery`, `listDeliveries`, `retryDelivery`) take public ids; `deliver(id)` and the job payload keep the internal delivery id (never shown). `ListResult` was already in place. Issue codes renamed to §8: `url_scheme_not_allowed`, `url_host_not_allowed` (with `params.reason`: `ip_literal`, `internal_name`, `refused_address`), `event_not_listed`, `too_many_events`. The problem catalog's statuses are pinned to §8 by a test.
+- **Tests:** `test/http.test.ts` (UUIDv7 ids, upper case accepted, uuid cursors, stale/foreign cursor 400, malformed ids 400, auto-increment ids in filters 400, ping payload id), `test/units.test.ts` (catalog statuses, issue codes, `params.reason`, `publicId`), `test/schema.test.ts` (the new unique index and NOT NULL), the other suites moved to public ids (`publicIds` / `publicIdOf` / `MISSING_ID` in `test/helpers/app.ts`).
+
+### Item 9: screens and retention (§9, §10)
+- **Done:** config keys `uiPath` (default `/webhooks`, 1–4 lowercase segments) and `permissions.view` (default `webhooks.view`, a permission name, never `*`); `webhookScreens({ path, uiPath, permission, policies, tenancy })` registers both screens through `ScreenRegistryToken.for('@strutvane/webhooks')` at `uiPath` and `uiPath/deliveries` (the old `webhooks.manage` constant is gone). `payloadRetentionDays` (default 7, 1 to `retentionDays`; capped at `retentionDays` when that is shorter): `webhooks:prune` nulls the payload of finished deliveries after it (`payload` is now nullable); the command reports `payloads`. A delivery without its payload is refused for retry (409) and never sent. `delivery.maxResponseBytes` 1 MiB was done in item 1. Config stub lists the new keys.
+- **Tests:** `test/provider.test.ts` (the real manifest at `/.well-known/strutvane.json` with a PermissionProvider: custom `uiPath` and permission, defaults, no screens without routes), `test/delivery.test.ts` (payloads nulled after the window, pending kept, idempotent, retry refused), `test/units.test.ts` (defaults and bounds).
+
+### Item 10: installer (§10)
+- **Done:** the provider was already listed in `bootstrap/providers.ts` (now tested). New `src/install/clash.ts`: before anything is staged the installer scans `database/migrations/` and `app/models/` (schema calls, `Model()`, `CREATE TABLE`) for any of the five table names and refuses with `WebhooksInstallError` `webhooks.install.table_clash` (names every clash and the fix); an unreadable folder or file, a dangling link or a folder past `MAX_DEPTH` refuses with `webhooks.install.scan_failed`. Links and junctions are followed, each real folder once. Its own migration is skipped. The devkit wraps the error in a `DevkitError` (cause = ours). Same scan as `@strutvane/settings` (framework gap 23).
+- **Tests:** `test/installer.test.ts` (each declaration form, nothing written on refusal, several clashes named, columns and non-source files ignored, idempotent re-install, unreadable folder, a linked folder, a link loop, too deep).
+
+### Item 11: MySQL (§15)
+- **Done:** README "Databases": MySQL and MariaDB are not supported in 0.1 (no real-server run in CI for the claim statements, the in-flight count and the slot race). No code change.
+
+### Deviations from the RFC (items 8–11 and the review fixes)
+- A list cursor whose row was deleted or pruned since is a 400 (start again), not a silent restart.
+- Per-event `permission` also applies to a PATCH that changes the URL (all of the endpoint's events), to `POST /deliveries/{id}/retry` (403) and to a delivery's payload (`payload: null`, `payloadHidden: true`); RFC §3 names only create and adding events. Hub RFC follow-up: amend §3.
+- Before every attempt `http:` needs `allowHttp` and an IP literal needs `allowIpLiterals` (the RFC re-applies only the address rules).
+- `endpoints.allow` wildcards must keep two labels (`*.hooks.example.com`).
+- The ping limit is a `last_ping_at` column on the endpoint (as §8 says), written conditionally.
+- With a real queue the sweep re-queues only deliveries overdue by more than `timeoutMs` + 60 s, at most a cap's worth per run.
+- The migration declares `endpoint_id` / `delivery_id` as plain `bigInteger` without foreign keys (§4 says constrained, cascade); deletes are explicit statements. Hub RFC follow-up: amend §4, or add the keys (with tenancy, composite) before 0.1.0.
+- MySQL is documented as unsupported in 0.1 (the RFC's alternative to a CI run).
+
+### Security review of the delta since 4562ef3 (security-reviewer agent, 2026-12-29)
+- 0 critical, 0 high, 1 medium, 7 low, 5 info. The medium and every low are fixed with regression tests (84257ba, af961f4 and the commits before them); the info items are design notes, kept with the review's details in the private findings file (hub, 2026-12-29 webhooks entry), not here.
+
 ## Next
-- Items 8–11 of RFC-0035 §18 (item 8 first: public uuids in views and routes, see the note under item 6).
-- Gate 3× on the final commit (lane c); PR #1 held until RFC-0035 is accepted.
+- Coordinator gate 3× on the final commit; then the PR #1 body and CI (macOS re-runs if cancelled with 0 steps). Don't merge without the lead.
 - Later (not blocking 0.1): a per-endpoint in-flight cap; MySQL and PostgreSQL integration tests for concurrent claims and endpoint creates (CI runs SQLite and PGlite only, which serialize writes).
 - Open items from the review are tracked in the private findings file (hub, 2026-12-28 webhooks entry), not here.
 
@@ -131,6 +160,7 @@ Branch: `feat/webhooks-0.1` (from `origin/main`, which held only README and LICE
 20. `UniqueViolationError` names the table and columns but not the index, so the package matches the driver error in its `cause` (`isUniqueViolationOn`) to tell one unique index from another.
 21. The encrypter can't say which key opened a value, so `webhooks:reseal` re-seals every secret on every run.
 22. The container refuses to rebind a token once it has been resolved, so tests that rotate `APP_KEY` mid-test bind a switchable encrypter before boot.
+23. The devkit has no table-name clash scan for installers, so `src/install/clash.ts` repeats the one `@strutvane/settings` uses (add-ons can't share code); it belongs in `@strutvane/framework/devkit`.
 
 ## How to verify
 - `npm ci` then `npm run ci` (3× green before any PR).

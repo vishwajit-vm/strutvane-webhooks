@@ -102,6 +102,7 @@
     "framework": "^0.5.0",
     "compat": "^0.5.0",
     "installer": "./dist/installer.mjs",
+    "commands": "./dist/commands.mjs",
     "installs": {
       "config": [
         "config/webhooks.ts"

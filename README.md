@@ -91,7 +91,7 @@ Endpoint URLs come from your teams, so the package treats every delivery as a re
 
 - the scheme is not `https:` (`http:` only with `endpoints.allowHttp`), or the URL has a user name, password or fragment, or is longer than 2,048 characters;
 - the port (explicit, or 443 / 80 by scheme) is not in `endpoints.ports` (`url_port_not_allowed`);
-- the host is a single label (`intranet`; one trailing dot is removed first, so `intranet.` too), has an empty label (`a..example.com`, `intranet..`), or is a name that only means this machine or network (`localhost`, `*.localhost`, `*.local`, `*.internal`, `*.home.arpa`);
+- the host is a single label (`intranet`; one trailing dot is removed first, so `intranet.` too), has an empty label (`a..example.com`, `intranet..`), or is a name that only means this machine or network (`localhost`, `*.localhost`, `*.local`, `*.internal`, `*.home.arpa`), unless `endpoints.allow` lists it (a name with an empty label is refused even then);
 - the host is an IP literal, unless `endpoints.allowIpLiterals`; even then Azure's host agent address (`168.63.129.16`, also as an IPv4-mapped, NAT64 or 6to4 IPv6 literal) is refused;
 - the host is your app's own (the host of `APP_URL`) and `endpoints.allow` doesn't list it (`url_host_not_allowed`).
 
@@ -115,7 +115,7 @@ A client you bind to `WebhookHttpClientToken` keeps its own resolver: the packag
 | `endpoints.allowHttp` | `false` | Allow `http:` endpoints. For local development: payloads and signatures cross the network unencrypted, and the app logs a warning at boot outside the `local` environment. |
 | `endpoints.allowIpLiterals` | `false` | Allow IP addresses as hosts (the address checks still run on every attempt). |
 | `endpoints.ports` | `[443]`, plus `80` with `allowHttp` | The only ports deliveries connect to (1 to 20 ports, each 1–65535). |
-| `endpoints.allow` | `[]` | CIDR ranges or host names (`*.hooks.example.com` for subdomains; a wildcard keeps at least two labels, so never `*.com`) deliveries may reach despite the guard, including your app's own host. **Every team's endpoints can reach what is listed**: list only receivers meant for all of them. |
+| `endpoints.allow` | `[]` | CIDR ranges or host names (`*.hooks.example.com` for subdomains; a wildcard keeps at least two labels, so never `*.com`) deliveries may reach despite the guard, including your app's own host and internal names such as `host.docker.internal` (its addresses are still checked, so list their range too, for example `192.168.65.0/24`). **Every team's endpoints can reach what is listed**: list only receivers meant for all of them. |
 | `delivery.timeoutMs` | `15000` | The whole attempt, DNS included (1,000–60,000). |
 | `delivery.maxResponseBytes` | `1048576` (1 MiB) | The most of a response read, then thrown away (1 KiB–4 MiB). A larger response, even a `2xx`, is a retried failure. |
 | `endpoints.disableAfterFailures`, `endpoints.disableAfterHours` | `30`, `24` | An endpoint is disabled when both hold: that many failed attempts in a row, and that many hours (1–720) since its last success or registration. |

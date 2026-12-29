@@ -658,6 +658,26 @@ describe('the problem and issue catalogs (RFC-0035 §8)', () => {
       expect(ISSUE_MESSAGES[old], old).toBeUndefined()
   })
 
+  it('an internal name listed in endpoints.allow is accepted (A-22)', () => {
+    // The acceptance setup: a local receiver on the Docker host.
+    const local = {
+      allowHttp: true,
+      allowIpLiterals: false,
+      ports: [443, 80, 4599],
+      allow: ['host.docker.internal', '192.168.65.0/24'],
+    }
+    expect(urlIssues('http://host.docker.internal:4599/hook', local)).toEqual([])
+    expect(
+      urlIssues('https://hooks.svc.internal/in', { ...RULES, allow: ['*.svc.internal'] }),
+    ).toEqual([])
+    const reason = (url: string, allow: string[]) =>
+      urlIssues(url, { ...RULES, allow }).map((i) => i.params?.['reason'])
+    // Only what is listed: another internal name is still refused.
+    expect(reason('https://other.internal/in', ['host.docker.internal'])).toEqual(['internal_name'])
+    // An empty label is never allowed, listed or not.
+    expect(reason('https://a..svc.internal/in', ['*.svc.internal'])).toEqual(['internal_name'])
+  })
+
   it('tells why a host is refused in params.reason, without echoing it', () => {
     const rules = RULES
     const reasons = (url: string) =>

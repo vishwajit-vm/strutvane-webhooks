@@ -6,7 +6,7 @@
 
 Signed outgoing webhooks and verified incoming webhooks for [Strutvane](https://github.com/vishwajit-vm/strutvane) apps, following the [Standard Webhooks 1.0.0](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md) specification (read 2026-12-28). It plays the part of spatie/laravel-webhook-server plus laravel-webhook-client.
 
-> **Status: 0.1 in development** (branch `feat/webhooks-0.1`, not on npm yet). Design: hub [RFC-0035](https://github.com/vishwajit-vm/strutvane/blob/rfc/webhooks/docs/rfcs/0035-webhooks.md) (draft).
+> **Status:** 0.1.0 is released on npm; changes are listed in the [CHANGELOG](CHANGELOG.md). Design: hub [RFC-0035](https://github.com/vishwajit-vm/strutvane/blob/main/docs/rfcs/0035-webhooks.md) (accepted).
 
 | | |
 |---|---|

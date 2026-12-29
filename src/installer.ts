@@ -1,13 +1,18 @@
 /**
  * `@strutvane/webhooks/installer`: what `node strut install:webhooks` does. It writes the config,
  * the endpoint policy (deny by default) and the migration (with the tenant column when tenancy is
- * on), and lists the provider and the config. Installing again changes nothing (every file is
- * written only when missing); uninstalling keeps the files and the tables (the delivery log is
- * the app's data).
+ * on), and lists `WebhooksServiceProvider` in `bootstrap/providers.ts` and `webhooks` in
+ * `config/index.ts`. Installing again changes nothing (every file is written only when missing);
+ * uninstalling keeps the files and the tables (the delivery log is the app's data).
+ *
+ * Before anything is staged it **refuses** when the app already declares a table with one of the
+ * package's fixed names (`install/clash.ts`, RFC-0035 §10), so a refused install changes
+ * nothing.
  *
  * @module
  */
 import type { DevkitInstallContext, DevkitInstaller } from '@strutvane/framework/devkit'
+import { assertNoTableClash } from './install/clash.ts'
 import {
   CONFIG_PATH,
   CONFIG_SOURCE,
@@ -30,6 +35,8 @@ export const installer: DevkitInstaller = {
   name: '@strutvane/webhooks',
   description: 'Webhooks: config, endpoint policy, webhook tables migration and provider',
   async install(ctx: DevkitInstallContext): Promise<void> {
+    // First, before anything is staged: the package's table names must be free.
+    await assertNoTableClash(ctx.projectRoot, [MIGRATION_PATH])
     await writeOnce(ctx, CONFIG_PATH, CONFIG_SOURCE)
     await writeOnce(ctx, POLICY_PATH, POLICY_SOURCE)
     if (!(await ctx.fs.exists(MIGRATION_PATH))) {
@@ -85,3 +92,10 @@ async function tenancyOf(
   const tenancy = typeof answer === 'boolean' ? answer : /\benabled\s*:\s*true\b/.test(code)
   return { tenancy, column }
 }
+
+export {
+  type TableClash,
+  WEBHOOK_TABLES,
+  WebhooksInstallError,
+  type WebhooksInstallErrorCode,
+} from './install/clash.ts'

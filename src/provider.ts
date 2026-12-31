@@ -186,7 +186,7 @@ export class WebhooksServiceProvider extends ServiceProvider {
       // The package keeps its own schedule (Retry-After, the endpoint's state, the attempt log),
       // so the queue never retries an attempt by itself.
       tries: 1,
-      timeout: Math.ceil(settings.delivery.timeoutMs / 1000) + 30,
+      timeout: deliveryJobTimeout(settings.delivery.timeoutMs),
       async handle(data, ctx) {
         await runDeliveryJob(data, ctx.tenantId, {
           tenancy,
@@ -266,6 +266,29 @@ export class WebhooksServiceProvider extends ServiceProvider {
 }
 
 export default WebhooksServiceProvider
+
+/**
+ * The longest delivery job timeout, in seconds. The framework refuses to dispatch a job whose
+ * timeout doesn't stay 5 s below its connection's `retryAfter` (default 90 s), so it is 80: a
+ * fresh app's `database` or `redis` connection takes every delivery job, whatever
+ * `delivery.timeoutMs` is.
+ */
+export const DELIVERY_JOB_MAX_TIMEOUT_SECONDS = 80
+
+/**
+ * The delivery job's timeout for an attempt timeout: the attempt (`delivery.timeoutMs`, which
+ * already includes DNS) plus 30 s for the database work around it, at most
+ * {@link DELIVERY_JOB_MAX_TIMEOUT_SECONDS}. At the longest attempt (60 s) that still leaves 20 s.
+ * Without the cap, a `timeoutMs` above 54 s made every dispatch fail
+ * (`queue_timeout_not_below_retry_after`), and deliveries waited for the `webhooks:retry` sweep.
+ *
+ * @example
+ * deliveryJobTimeout(15_000) // 45
+ * deliveryJobTimeout(60_000) // 80
+ */
+export function deliveryJobTimeout(timeoutMs: number): number {
+  return Math.min(DELIVERY_JOB_MAX_TIMEOUT_SECONDS, Math.ceil(timeoutMs / 1000) + 30)
+}
 
 /**
  * The `webhooks.deliver` job's payload: the delivery's id and its tenant, nothing else (RFC-0035

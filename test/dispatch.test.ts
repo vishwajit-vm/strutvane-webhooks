@@ -17,7 +17,11 @@ import {
   registerQueueDriver,
 } from '@strutvane/framework/queue'
 import { describe, expect, it } from 'vitest'
-import { runDeliveryJob } from '../src/provider.ts'
+import {
+  DELIVERY_JOB_MAX_TIMEOUT_SECONDS,
+  deliveryJobTimeout,
+  runDeliveryJob,
+} from '../src/provider.ts'
 import {
   DEFAULT_SETTINGS,
   type EngineName,
@@ -153,6 +157,36 @@ describe('a burst on a real queue', () => {
     expect(driver.pushed).toHaveLength(12)
     const rows = await fx.rows('webhook_deliveries', TENANT_A)
     expect(rows.every((r) => r['status'] === 'succeeded' && r['deferred_at'] === null)).toBe(true)
+  })
+})
+
+describe('the delivery job timeout on a real queue', () => {
+  it('stays 5 s below the default retryAfter (90 s) whatever delivery.timeoutMs is', () => {
+    expect(deliveryJobTimeout(1_000)).toBe(31)
+    expect(deliveryJobTimeout(15_000)).toBe(45)
+    expect(deliveryJobTimeout(50_000)).toBe(80)
+    expect(deliveryJobTimeout(60_000)).toBe(DELIVERY_JOB_MAX_TIMEOUT_SECONDS)
+    expect(DELIVERY_JOB_MAX_TIMEOUT_SECONDS + 5).toBeLessThan(90)
+  })
+
+  it('queues and delivers with the longest attempt timeout (60 s)', async () => {
+    // A 90 s job timeout here was refused at dispatch (queue_timeout_not_below_retry_after): the
+    // delivery waited for the sweep, and every send logged a warning.
+    const { fx, driver } = await queuedApp('sqlite', {
+      ...DEFAULT_SETTINGS,
+      delivery: { timeoutMs: 60_000 },
+    })
+    await endpoint(fx, { url: 'https://a.example.com/in' }, TENANT_A)
+    await fx.inApp(() => fx.service().send('invoice.paid', { id: 7 }), TENANT_A)
+    expect(fx.logger.messages('warn')).not.toContain(
+      'webhooks: the delivery job could not be queued; the sweep sends it',
+    )
+    expect(driver.pushed).toHaveLength(1)
+    await work(fx, driver)
+    expect(fx.http.recorded().map((r) => r.url)).toEqual(['https://a.example.com/in'])
+    expect(await fx.rows('webhook_deliveries', TENANT_A)).toEqual([
+      expect.objectContaining({ status: 'succeeded' }),
+    ])
   })
 })
 

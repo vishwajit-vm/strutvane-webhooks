@@ -116,7 +116,7 @@ A client you bind to `WebhookHttpClientToken` keeps its own resolver: the packag
 | `endpoints.allowIpLiterals` | `false` | Allow IP addresses as hosts (the address checks still run on every attempt). |
 | `endpoints.ports` | `[443]`, plus `80` with `allowHttp` | The only ports deliveries connect to (1 to 20 ports, each 1–65535). |
 | `endpoints.allow` | `[]` | CIDR ranges or host names (`*.hooks.example.com` for subdomains; a wildcard keeps at least two labels, so never `*.com`) deliveries may reach despite the guard, including your app's own host and internal names such as `host.docker.internal` (its addresses are still checked, so list their range too, for example `192.168.65.0/24`). **Every team's endpoints can reach what is listed**: list only receivers meant for all of them. |
-| `delivery.timeoutMs` | `15000` | The whole attempt, DNS included (1,000–60,000). |
+| `delivery.timeoutMs` | `15000` | The whole attempt, DNS included (1,000–60,000). The delivery job's timeout is this plus 30 s, at most 80 s, so it stays 5 s below a queue connection's default `retryAfter` (90 s). |
 | `delivery.maxResponseBytes` | `1048576` (1 MiB) | The most of a response read, then thrown away (1 KiB–4 MiB). A larger response, even a `2xx`, is a retried failure. |
 | `endpoints.disableAfterFailures`, `endpoints.disableAfterHours` | `30`, `24` | An endpoint is disabled when both hold: that many failed attempts in a row, and that many hours (1–720) since its last success or registration. |
 

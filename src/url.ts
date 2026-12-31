@@ -117,7 +117,8 @@ export function urlIssues(
   if (isIpLiteral(host)) {
     if (!rules.allowIpLiterals) issues.push(hostIssue(path, 'ip_literal'))
     else if (addresses.refusesAddress(host)) issues.push(hostIssue(path, 'refused_address'))
-  } else if (isInternalName(host)) issues.push(hostIssue(path, 'internal_name'))
+  } else if (isInternalName(host) && !listedInternalName(host, addresses))
+    issues.push(hostIssue(path, 'internal_name'))
   else if (addresses.refusesHost(host)) issues.push(hostIssue(path, 'refused_address'))
   return issues
 }
@@ -127,7 +128,8 @@ export function urlIssues(
  * code for every refused host; the reason tells a form which hint to show):
  *
  * - `ip_literal`: an IP address while `endpoints.allowIpLiterals` is off;
- * - `internal_name`: `localhost`, `*.local`, `*.internal`, a single-label name…;
+ * - `internal_name`: `localhost`, `*.local`, `*.internal`, a single-label name… that
+ *   `endpoints.allow` doesn't list;
  * - `refused_address`: this app's own host, or an address deliveries never reach.
  */
 export type HostRefusal = 'ip_literal' | 'internal_name' | 'refused_address'
@@ -161,6 +163,20 @@ export function isInternalName(host: string): boolean {
   // public name, and resolvers treat it differently: refused like an internal one.
   if (INTERNAL_NAMES.has(host) || !host.includes('.') || host.split('.').includes('')) return true
   return INTERNAL_SUFFIXES.some((suffix) => host.endsWith(suffix))
+}
+
+/**
+ * Does `endpoints.allow` name this internal host (exactly, or through `*.domain`)? The README
+ * promises that listed hosts are reachable "despite the guard" (acceptance A-22: a local receiver
+ * at `host.docker.internal` was refused). The addresses it resolves to are still checked on every
+ * attempt, so the allow list must also hold their range (`192.168.65.0/24`). A name with an empty
+ * label (`a..b`) is never allowed: resolvers treat it differently.
+ *
+ * @example
+ * listedInternalName('host.docker.internal', new AddressRules({ allow: ['host.docker.internal'] })) // true
+ */
+export function listedInternalName(host: string, addresses: AddressRules): boolean {
+  return !host.split('.').includes('') && addresses.hostAllowed(host)
 }
 
 /**

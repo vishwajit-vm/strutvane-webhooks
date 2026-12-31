@@ -92,12 +92,17 @@ export const INSTALL_MESSAGES: Readonly<Record<WebhooksInstallErrorCode, string>
     'The app already declares a table named ":table" (in :path).:others The webhooks package needs that name for its own table and will not share it: rename the app’s table (a migration with schema.rename) and its model, then install again.',
   'webhooks.install.scan_failed':
     'Could not read :path (:code) while checking that the webhook table names are free. Fix its permissions (or remove it) and install again.',
+  // The text comes from install/tenancy.ts (shared with the other add-on installers).
+  'webhooks.install.tenancy_unreadable': ':detail',
+  'webhooks.install.tenancy_mismatch': ':detail',
 })
 
 /** The stable codes of {@link WebhooksInstallError}. */
 export type WebhooksInstallErrorCode =
   | 'webhooks.install.table_clash'
   | 'webhooks.install.scan_failed'
+  | 'webhooks.install.tenancy_unreadable'
+  | 'webhooks.install.tenancy_mismatch'
 
 /**
  * Thrown when the install must stop; its message says how to fix it.

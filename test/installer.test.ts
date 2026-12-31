@@ -132,6 +132,101 @@ describe('installer', () => {
     expect(read(refused, MIGRATION_PATH)).not.toContain('t.tenant(')
   })
 
+  describe('teams apps made by create-strutvane (acceptance A-15, A-16)', () => {
+    /** What create-strutvane 0.5.7 writes for `--teams`: JSON, quoted keys. */
+    const INSTALLER_TENANCY = `// Teams: each customer company sees only its own data.
+// "resolver": how a request picks its team (the in-app team switcher, or the subdomain).
+export default {
+  "enabled": true,
+  "column": "tenant_id",
+  "resolver": "session"
+}
+`
+    function teamsApp(): string {
+      const root = skeleton()
+      writeFileSync(join(root, 'config', 'tenancy.ts'), INSTALLER_TENANCY)
+      return root
+    }
+
+    it('reads the quoted "enabled": true and writes the tenant column, saying so', async () => {
+      const root = teamsApp()
+      const result = await runInstaller(installer, { projectRoot: root })
+      expect(read(root, MIGRATION_PATH)).toContain("t.tenant('tenant_id')")
+      expect(result.messages.map((m) => m.message).join('\n')).toContain(
+        'Tenancy is on: the webhook tables get the tenant column tenant_id',
+      )
+    })
+
+    it('says when tenancy is off, and how to turn it on', async () => {
+      const result = await runInstaller(installer, { projectRoot: skeleton(false) })
+      expect(result.messages.map((m) => m.message).join('\n')).toContain(
+        'Tenancy is off: the webhook tables are global. If the app has teams, run install:webhooks --tenancy',
+      )
+    })
+
+    it.each([
+      ['installing again', {}],
+      ['installing again with --tenancy', { tenancy: true }],
+    ])(
+      '%s over a global migration refuses with the fix and changes nothing',
+      async (_n, answers) => {
+        const root = teamsApp()
+        const wrong = migrationSource(false)
+        writeFileSync(join(root, MIGRATION_PATH), wrong)
+        const error = await refusal(runInstaller(installer, { projectRoot: root, answers }))
+        expect(error.code).toBe('webhooks.install.tenancy_mismatch')
+        expect(error.message).toContain(`${MIGRATION_PATH} was written without a tenant column`)
+        expect(error.message).toContain('tenancy is on with the tenant column tenant_id')
+        expect(error.message).toContain(`delete ${MIGRATION_PATH}`)
+        expect(error.message).toContain('node strut install:webhooks --tenancy')
+        expect(error.message).toContain('node strut migrate:rollback')
+        expect(read(root, MIGRATION_PATH)).toBe(wrong)
+        expect(existsSync(join(root, CONFIG_PATH))).toBe(false)
+        expect(read(root, 'bootstrap/providers.ts')).toBe(PROVIDERS)
+        // The fix it gives works: without the file, --tenancy writes the tenant tables.
+        rmSync(join(root, MIGRATION_PATH))
+        await runInstaller(installer, { projectRoot: root, answers: { tenancy: true } })
+        expect(read(root, MIGRATION_PATH)).toContain("t.tenant('tenant_id')")
+      },
+    )
+
+    it('refuses a tenant migration in an app without tenancy, or with another column', async () => {
+      const off = skeleton(false)
+      writeFileSync(join(off, MIGRATION_PATH), migrationSource(true))
+      const error = await refusal(runInstaller(installer, { projectRoot: off }))
+      expect(error.code).toBe('webhooks.install.tenancy_mismatch')
+      expect(error.message).toContain('with the tenant column tenant_id, but tenancy is off')
+      expect(error.message).toContain('--no-tenancy')
+      const other = skeleton(true, 'team_id')
+      writeFileSync(join(other, MIGRATION_PATH), migrationSource(true, 'tenant_id'))
+      const column = await refusal(runInstaller(installer, { projectRoot: other }))
+      expect(column.message).toContain('tenancy is on with the tenant column team_id')
+    })
+
+    it('installing again over a matching migration still changes nothing', async () => {
+      const root = teamsApp()
+      await runInstaller(installer, { projectRoot: root })
+      const first = read(root, MIGRATION_PATH)
+      // Not refused (it resolves); nothing to commit, so the migration is kept as it is.
+      await runInstaller(installer, { projectRoot: root })
+      expect(read(root, MIGRATION_PATH)).toBe(first)
+    })
+
+    it('refuses an unreadable config/tenancy.ts unless an answer settles it', async () => {
+      const root = skeleton()
+      writeFileSync(
+        join(root, 'config', 'tenancy.ts'),
+        "export default { enabled: process.env['TEAMS'] === 'on' }\n",
+      )
+      const error = await refusal(runInstaller(installer, { projectRoot: root }))
+      expect(error.code).toBe('webhooks.install.tenancy_unreadable')
+      expect(error.message).toContain('install:webhooks --tenancy, or --no-tenancy')
+      expect(existsSync(join(root, MIGRATION_PATH))).toBe(false)
+      await runInstaller(installer, { projectRoot: root, answers: { tenancy: false } })
+      expect(read(root, MIGRATION_PATH)).not.toContain('t.tenant(')
+    })
+  })
+
   it("uses the app's tenant column, and refuses an unsafe one", async () => {
     const root = skeleton(true, 'team_id')
     await runInstaller(installer, { projectRoot: root })

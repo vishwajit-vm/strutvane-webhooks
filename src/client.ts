@@ -25,7 +25,7 @@ import { HttpClient } from '@strutvane/framework'
 import { AddressRules, normalizeHost } from './address.ts'
 import { createDnsResolver, dnsTimeoutMs, type HostResolver } from './resolver.ts'
 import type { AttemptError } from './retry.ts'
-import { effectivePort, isInternalName, isIpLiteral } from './url.ts'
+import { effectivePort, isInternalName, isIpLiteral, listedInternalName } from './url.ts'
 
 /**
  * Thrown by {@link guardResolver} when a DNS answer is refused. The framework's client reports a
@@ -135,7 +135,7 @@ export function createDeliveryClient(options: DeliveryClientOptions): HttpClient
  *   changing the URL or the setting. So a saved `http:` URL stops being sent in clear text as soon
  *   as `allowHttp` is off, whatever its port.
  * - `ssrf_blocked` (the endpoint is disabled): the app's own host, a single-label or internal
- *   name (an empty label too), an IP literal while `allowIpLiterals` is off, or a refused literal
+ *   name that `endpoints.allow` doesn't list (an empty label always), an IP literal while `allowIpLiterals` is off, or a refused literal
  *   address.
  *
  * @example
@@ -154,6 +154,7 @@ export function checkTarget(target: string, rules: DeliveryRules): AttemptError 
       ? 'ssrf_blocked'
       : undefined
   if (addresses.refusesHost(host)) return 'ssrf_blocked'
-  if (isInternalName(host)) return 'ssrf_blocked'
+  // An internal name listed in endpoints.allow is allowed (A-22); its addresses are still checked.
+  if (isInternalName(host) && !listedInternalName(host, addresses)) return 'ssrf_blocked'
   return undefined
 }

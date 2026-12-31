@@ -92,6 +92,15 @@ describe('address rules', () => {
 describe('checkTarget (before every attempt)', () => {
   const rules = { ports: [443], allow: [], appHost: 'app.example.com' }
 
+  it('lets an internal name through only when endpoints.allow lists it (A-22)', () => {
+    const local = { ports: [4599], allow: ['host.docker.internal'], allowHttp: true }
+    expect(checkTarget('http://host.docker.internal:4599/hook', local)).toBeUndefined()
+    expect(checkTarget('http://other.docker.internal:4599/hook', local)).toBe('ssrf_blocked')
+    expect(checkTarget('http://host.docker.internal:4599/hook', { ...local, allow: [] })).toBe(
+      'ssrf_blocked',
+    )
+  })
+
   it('lets a public https URL through', () => {
     expect(checkTarget('https://hooks.example.com/in', rules)).toBeUndefined()
     expect(

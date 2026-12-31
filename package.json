@@ -1,6 +1,6 @@
 {
   "name": "@strutvane/webhooks",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Signed outgoing webhooks for Strutvane apps (Standard Webhooks): per-team endpoints, delivery through the queue with backoff, a delivery log, secret rotation, SSRF-guarded sending; plus verification of incoming signed webhooks with replay protection.",
   "keywords": [
     "strutvane",

@@ -12,7 +12,7 @@ Signed outgoing webhooks and verified incoming webhooks for [Strutvane](https://
 |---|---|
 | Package | `@strutvane/webhooks` |
 | Needs | `@strutvane/framework` ^0.5.0 || ^0.6.0 (peer) |
-| License | MIT |
+| License | MIT © Vishwajit Mall |
 
 ## What it does
 
@@ -182,3 +182,9 @@ With tenancy on, the package keeps the teams that registered an endpoint in `web
 npm ci
 npm run ci   # Biome, tsc, Vitest with coverage (SQLite and PGlite in process), tsdown
 ```
+
+## Author
+
+Strutvane is created and maintained by **Vishwajit Mall** — [@vishwajitvm](https://github.com/vishwajitvm) · vishwajitmall50@gmail.com
+
+Trademarks: see [TRADEMARKS.md](TRADEMARKS.md).

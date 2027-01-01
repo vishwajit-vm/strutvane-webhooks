@@ -174,7 +174,9 @@ describe('row-level security on PGlite', { timeout: 120_000 }, () => {
       fx.connection.run(
         unsafeRaw(
           'test',
-          sql`SELECT relname, relrowsecurity FROM pg_class WHERE relname IN ('webhook_endpoints', 'webhook_deliveries', 'webhook_attempts') ORDER BY relname`,
+          // The names are bound values: framework 0.8 refuses a no-tenant statement that names an
+          // RLS-bound table (framework#188), and it reads the names in SQL text as tables.
+          sql`SELECT relname, relrowsecurity FROM pg_class WHERE relname IN (${'webhook_endpoints'}, ${'webhook_deliveries'}, ${'webhook_attempts'}) ORDER BY relname`,
         ),
       ),
     )

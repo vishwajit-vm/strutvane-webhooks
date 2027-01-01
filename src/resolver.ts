@@ -19,17 +19,18 @@
  * @module
  */
 import { promises as dns } from 'node:dns'
-import type { HttpClient } from '@strutvane/framework'
 
 /**
  * A host-name resolver as the framework's `HttpClient` takes it (`resolver` option).
  *
+ * Spelled out rather than read from `HttpClientOptions`: framework 0.7 widens that option to
+ * `'system' | 'dns' | DnsResolver` and passes an `AbortSignal` (RFC-0042 N1), while 0.5 and 0.6
+ * take `(hostname) => Promise<readonly string[]>`. This shape is a valid resolver for both.
+ *
  * @example
  * const resolver: HostResolver = async () => ['93.184.215.14']
  */
-export type HostResolver = NonNullable<
-  NonNullable<ConstructorParameters<typeof HttpClient>[0]>['resolver']
->
+export type HostResolver = (hostname: string, signal?: AbortSignal) => Promise<readonly string[]>
 
 /** The longest a delivery's DNS resolution may take, whatever the attempt timeout. */
 export const MAX_DNS_TIMEOUT_MS = 5_000

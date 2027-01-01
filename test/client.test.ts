@@ -15,7 +15,12 @@ import {
   embeddedIpv4,
   normalizeHost,
 } from '../src/address.ts'
-import { checkTarget, guardResolver, RefusedAddressError } from '../src/client.ts'
+import {
+  checkTarget,
+  createDeliveryClient,
+  guardResolver,
+  RefusedAddressError,
+} from '../src/client.ts'
 import { checkCreate, checkUpdate } from '../src/input.ts'
 import { WebhooksServiceProvider } from '../src/provider.ts'
 import { createDnsResolver, dnsTimeoutMs } from '../src/resolver.ts'
@@ -196,6 +201,22 @@ describe('sendAttempt', () => {
     )
     expect(sent.verdict.kind).toBe('succeeded')
     http.assertSentCount(1)
+  })
+
+  it('reaches every port endpoints.ports allows through its own client (framework 0.7 ports)', async () => {
+    // Framework 0.7's client reaches only 80 and 443 unless told otherwise (RFC-0042 N1); the
+    // delivery client hands it endpoints.ports, so an operator's extra port keeps working.
+    const rules = { ...limits, ports: [443, 8443] }
+    const own = createDeliveryClient({ ...rules, resolver: async () => ['93.184.215.14'] })
+    own.fake({ '*': { status: 204 } })
+    const sent = await sendAttempt(
+      own,
+      { ...request, url: 'https://hooks.example.com:8443/in' },
+      rules,
+      0,
+    )
+    expect(sent.verdict.kind).toBe('succeeded')
+    own.assertSentCount(1)
   })
 
   it('turns a refused DNS answer into ssrf_blocked, and other resolver errors into dns_failed', async () => {

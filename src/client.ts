@@ -76,8 +76,9 @@ export function guardResolver(
   rules: Pick<DeliveryRules, 'allow' | 'appHost'>,
 ): HostResolver {
   const addresses = new AddressRules(rules)
-  return async (hostname) => {
-    const answers = await inner(hostname)
+  return async (hostname, signal) => {
+    // Framework 0.7 passes the request deadline's signal; 0.5/0.6 pass none.
+    const answers = await inner(hostname, signal)
     if (addresses.hostAllowed(hostname)) return answers
     for (const answer of answers)
       if (typeof answer === 'string' && addresses.refusesAddress(answer))
@@ -115,13 +116,19 @@ export function createDeliveryClient(options: DeliveryClientOptions): HttpClient
       timeoutMs: dnsTimeoutMs(options.timeoutMs),
       ...(options.servers === undefined ? {} : { servers: options.servers }),
     })
-  return new HttpClient({
+  // `ports`: framework 0.7's client reaches only 80 and 443 unless told otherwise (RFC-0042 N1),
+  // so it gets `endpoints.ports` too, or an operator's extra port (8443) would pass checkTarget
+  // and then be refused at send time. Framework 0.5 and 0.6 have no such option and ignore it; it
+  // goes in through a variable because their `HttpClientOptions` type doesn't list it.
+  const clientOptions = {
     allow: [...options.allow],
+    ports: [...options.ports],
     timeoutMs: options.timeoutMs,
     maxBytes: options.maxResponseBytes,
     maxRedirects: 0,
     resolver: guardResolver(inner, options),
-  })
+  }
+  return new HttpClient(clientOptions)
 }
 
 /**

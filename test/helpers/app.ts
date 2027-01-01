@@ -300,7 +300,8 @@ export async function webhooksApp(options: WebhooksAppOptions = {}): Promise<Web
       tables: Object.fromEntries(replay.state.tables.map((table) => [table.name, table])),
     })
   } else registerSchema({ version: 1, tables: {} })
-  if (options.runtimeRole === true && engine === 'pglite') {
+  const runtimeRole = options.runtimeRole === true && engine === 'pglite'
+  if (runtimeRole) {
     await runWithoutTenant('test setup', async () => {
       await connection.run(sql`CREATE ROLE app_runtime NOLOGIN`)
       await connection.run(sql`GRANT USAGE ON SCHEMA public TO app_runtime`)
@@ -409,12 +410,23 @@ export async function webhooksApp(options: WebhooksAppOptions = {}): Promise<Web
       }
     },
     async rows(table, tenant) {
-      const result = await runWithoutTenant('test inspection', () =>
+      const read = () =>
         connection.run(
           unsafeRaw('test inspection', sql`SELECT * FROM ${sql.id(table)} ORDER BY 1`),
           tenant === undefined ? {} : { tenantId: tenant },
-        ),
-      )
+        )
+      const result = await runWithoutTenant('test inspection', async () => {
+        if (tenant !== undefined || !runtimeRole) return read()
+        // Without a tenant, RLS shows the runtime role no rows, and framework 0.8 refuses such a
+        // read (framework#188). Inspect every tenant's rows as the owner (PGlite's superuser)
+        // instead, then go back to the runtime role.
+        await connection.run(sql`RESET ROLE`)
+        try {
+          return await read()
+        } finally {
+          await connection.run(sql`SET ROLE app_runtime`)
+        }
+      })
       return result.rows.map((row) => ({ ...row }))
     },
     async create(table, values, tenant) {

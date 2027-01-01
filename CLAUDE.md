@@ -8,7 +8,7 @@ Project memory for Claude Code in this repository. Keep it short, accurate and c
 
 ## What this repo is
 
-Signed outgoing webhooks and verification of incoming ones for Strutvane apps, following the Standard Webhooks 1.0.0 specification (spatie/laravel-webhook-server + webhook-client, Svix-style): per-tenant endpoints subscribed to events from a catalogue in `config/webhooks.ts`, delivery through the framework queue with backoff and a delivery log, secret rotation with overlap, SSRF-guarded sending through a package-owned framework `HttpClient` (never the app's `HttpClientToken`: its allow list must not reach teams' endpoints), and a verifier with replay protection. An **add-on**: depends only on `@strutvane/framework` (peer + dev, `^0.5.0`; dev pinned to 0.5.8) through its public subpaths, never on another add-on. Design: hub RFC-0035 (`docs/rfcs/0035-webhooks.md`), accepted in hub#93 (decision #167).
+Signed outgoing webhooks and verification of incoming ones for Strutvane apps, following the Standard Webhooks 1.0.0 specification (spatie/laravel-webhook-server + webhook-client, Svix-style): per-tenant endpoints subscribed to events from a catalogue in `config/webhooks.ts`, delivery through the framework queue with backoff and a delivery log, secret rotation with overlap, SSRF-guarded sending through a package-owned framework `HttpClient` (never the app's `HttpClientToken`: its allow list must not reach teams' endpoints), and a verifier with replay protection. An **add-on**: depends only on `@strutvane/framework` (peer + dev, `^0.5.0`; dev pinned to 0.8.0) through its public subpaths, never on another add-on. Design: hub RFC-0035 (`docs/rfcs/0035-webhooks.md`), accepted in hub#93 (decision #167).
 
 ## Status
 
